@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
         LocalTrajectoryBuilder2D soft(options, {"scan"});
         soft.SetGlobalMap(grid);
         soft.SetPose(id, map_from_local);
+        auto previous = transform::Project2D(map_from_local);
         for (int i = 0; i < 16; ++i) {
           sensor::TimedPointCloudData scan{
               common::FromUniversal(1000000000LL + 1000000LL * ++tick),
@@ -100,8 +101,14 @@ int main(int argc, char** argv) {
           auto r = soft.AddRangeData("scan", map_from_local, scan);
           if (!r || (i < 5 && r->insertion_result))
             throw std::runtime_error("Invalid soft relocation bootstrap");
-          if (i != 15) continue;
           const auto pose = transform::Project2D(map_from_local * r->local_pose);
+          const auto step = previous.inverse() * pose;
+          if (step.translation().norm() > .07 ||
+              std::abs(step.rotation().angle()) > .04 ||
+              (r->insertion_result && pose.translation().norm() > .03))
+            throw std::runtime_error("Abrupt or prematurely inserted alignment");
+          previous = pose;
+          if (i != 15) continue;
           if (pose.translation().norm() > .03 ||
               std::abs(pose.rotation().angle()) > .02 ||
               std::string(soft.TrackingState()) != "TRACKING")

@@ -386,6 +386,7 @@ void LocalTrajectoryBuilder2D::ResetRolling() {
   last_matching_time_.reset();
   last_search_.reset();
   last_fix_.reset();
+  alignment_progress_ = 0.;
   target_transform_.reset();
   rejected_local_ = 0;
   previous_local_.reset();
@@ -426,17 +427,25 @@ transform::Rigid2d LocalTrajectoryBuilder2D::FuseGlobal(
   if (!last_search_ || common::ToSeconds(time - *last_search_) + 1e-6 >= interval) {
     last_search_ = time;
     last_search_pose_ = local;
-    fix = TryGlobalMatch(output, local_to_map, cloud);
+    // During initial alignment, search around the confirmed map solution.
+    // The partially corrected output may still lie outside the tracking window.
+    const bool aligning = !last_fix_ && target_transform_;
+    fix = TryGlobalMatch(aligning ? *target_transform_ * local : output,
+                         local_to_map, cloud);
     if (fix) {
       target_transform_ = *fix * local.inverse();
       ambiguous_ = false;
     } else {
+      if (aligning) {
+        is_global_match_ = false;
+        alignment_progress_ = 0.;
+      }
       target_transform_.reset();
     }
   }
 
   // Apply correction at the robot, not at the map origin. Never insert
-  // intermediate blends. Initial alignment has no previous trusted output.
+  // intermediate blends. Ease the correction independently of local motion.
   if (target_transform_) {
     const auto desired = *target_transform_ * local;
     const auto delta = output.inverse() * desired;
@@ -445,10 +454,21 @@ transform::Rigid2d LocalTrajectoryBuilder2D::FuseGlobal(
     if (last_fix_) {
       ratio = std::min({1., .20 * dt / std::max(1e-9, delta.translation().norm()),
                         .15 * dt / std::max(1e-9, std::abs(angle))});
+    } else if (alignment_progress_ > 0. || delta.translation().norm() > .02 ||
+               std::abs(angle) > .01) {
+      // Smoothstep over 0.8 s of scan time. Bound changes if a new scan
+      // shifts the target. A fresh match is required to finish alignment.
+      const auto ease = [](double x) { return x * x * (3. - 2. * x); };
+      const double previous = ease(alignment_progress_);
+      alignment_progress_ = std::min(1., alignment_progress_ + dt / .8);
+      const double fraction = alignment_progress_ >= 1. ? 1. :
+          (ease(alignment_progress_) - previous) / std::max(1e-12, 1. - previous);
+      ratio = std::min({fraction, .65 * dt / std::max(1e-9, delta.translation().norm()),
+                        1. * dt / std::max(1e-9, std::abs(angle))});
     }
     output = output * transform::Rigid2d(ratio * delta.translation(), ratio * angle);
     graph_from_rolling_ = output * local.inverse();
-    if (ratio >= 1.) {
+    if (ratio >= 1. && (last_fix_ || fix)) {
       target_transform_.reset();
       if (fix) {
         *verified = true;
