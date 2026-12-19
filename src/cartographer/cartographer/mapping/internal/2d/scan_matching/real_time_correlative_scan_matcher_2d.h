@@ -83,6 +83,7 @@ class RealTimeCorrelativeScanMatcher2D {
     kLocalMatch = 0,
     kManualRelocation = 1,
     kMotionExceeded = 2,
+    kTracking = 3,
     kWideRange = 5,        // 兼容旧调用；等同 0.35 m / ±0.52 rad
     kExtraWideRange = 6,   // 兼容旧调用；等同 0.35 m / ±0.52 rad
   };

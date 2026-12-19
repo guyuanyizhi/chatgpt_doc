@@ -162,6 +162,11 @@ double RealTimeCorrelativeScanMatcher2D::Match(
   double angular_search_window = options_.angular_search_window();
   bool is_score_for_global_search = false;
   switch (search_window_mode) {
+    case kTracking:
+      linear_search_window = 0.15;
+      angular_search_window = 0.10;
+      is_score_for_global_search = true;
+      break;
     case kManualRelocation:
       // 手动重定位: 位置 0.35m (用户要求, 覆盖点选/时序/播包轻微偏差)
       // + 角度 ±30° (0.52rad, 参照 0.35m/±30° 重定位窗口).
@@ -208,7 +213,7 @@ double RealTimeCorrelativeScanMatcher2D::Match(
   // 雷达最远点 ~20m 时步长会细到 0.0025rad, 90° 也产生 600+ 角度,
   // 候选爆炸卡死; 粗步长 30 角度 → 61 角度候选 × 位置 21² ≈ 2.7 万,
   // 单帧 <33ms 可完成, 角度精度由后续 Ceres 精修补齐
-  if (search_window_mode == kManualRelocation) {
+  if (search_window_mode == kManualRelocation || search_window_mode == kTracking) {
     constexpr double kCoarseAngularStep = 0.03;
     search_parameters.angular_perturbation_step_size = kCoarseAngularStep;
     search_parameters.num_angular_perturbations =
@@ -246,12 +251,12 @@ double RealTimeCorrelativeScanMatcher2D::Match(
   if (search_window_mode != kLocalMatch) {
     candidates.erase(
         std::remove_if(candidates.begin(), candidates.end(),
-                       [](const Candidate2D& candidate) {
+                       [linear_search_window, angular_search_window](const Candidate2D& candidate) {
                          return std::hypot(candidate.x, candidate.y) >
-                                    kMaxNonLocalTranslation +
+                                    std::min(kMaxNonLocalTranslation, linear_search_window) +
                                         kSearchLimitEpsilon ||
                                 std::abs(candidate.orientation) >
-                                    kMaxNonLocalOrientation +
+                                    std::min(kMaxNonLocalOrientation, angular_search_window) +
                                         kSearchLimitEpsilon;
                        }),
         candidates.end());

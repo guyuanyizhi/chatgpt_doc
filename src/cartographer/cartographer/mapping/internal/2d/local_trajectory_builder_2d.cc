@@ -529,8 +529,9 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   using SearchWindowMode =
       scan_matching::RealTimeCorrelativeScanMatcher2D::SearchWindowMode;
   // 所有全局搜索模式都保证不超过用户要求的 0.35 m / 0.52 rad.
+  const bool tracking = is_global_match_ && global_search_fail_streak_ == 0;
   const SearchWindowMode search_window_mode =
-      SearchWindowMode::kManualRelocation;
+      tracking ? SearchWindowMode::kTracking : SearchWindowMode::kManualRelocation;
 
   transform::Rigid2d rtcsm_global_pose = global_pose_prediction;
   const double rtcsm_score = real_time_correlative_scan_matcher_.Match(
@@ -556,6 +557,14 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   if (!summary.IsSolutionUsable() ||
       !global_pose_observation->translation().allFinite() ||
       !std::isfinite(global_pose_observation->rotation().angle())) {
+    RegisterGlobalMatchFailure();
+    return nullptr;
+  }
+  // Ceres is unconstrained. Check its final displacement as well as the
+  // discrete seed, widening the next search after a rejected tracking step.
+  if (!common::ConsistentCandidate(global_pose_prediction, *global_pose_observation,
+                                   tracking ? .150001 : .350001,
+                                   tracking ? .100001 : .520001)) {
     RegisterGlobalMatchFailure();
     return nullptr;
   }

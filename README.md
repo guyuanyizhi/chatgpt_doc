@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+**AGV V2 候选版** · [部署、模拟结果和自动恢复限制](AGV_V2.md)。首次建议用 guard:=true auto_reset:=false。
+
 定位修复版的运行示例、上游差异、模拟结果与限制见 [LOCALIZATION.md](LOCALIZATION.md)。
 
 这是一个从 AGV ROS 2 Cartographer 工作空间中拆分出的 **2D-only** 版本，

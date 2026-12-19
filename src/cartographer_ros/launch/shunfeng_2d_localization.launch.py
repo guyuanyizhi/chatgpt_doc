@@ -127,6 +127,20 @@ def generate_launch_description():
         DeclareLaunchArgument('set_inital_pose_oz', default_value='0.0'),
         DeclareLaunchArgument('set_inital_pose_ow', default_value='1.0'),
 
+        DeclareLaunchArgument('guard', default_value='false',
+                              description='开启独立激光定位检查与停车候选搜索'),
+        DeclareLaunchArgument('auto_reset', default_value='false',
+                              description='允许通过验证的停车候选触发 /initialpose'),
+        Node(
+            package='carto_guard', executable='guard', output='screen',
+            condition=IfCondition(LaunchConfiguration('guard')),
+            parameters=[{
+                'map_yaml': ParameterValue(global_map_pgm, value_type=str),
+                'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+                'auto_reset': ParameterValue(LaunchConfiguration('auto_reset'), value_type=bool),
+            }],
+        ),
+
         # Cartographer 节点 (纯定位模式)
         # 说明: ROS 1 的 output="log" 在 ROS 2 里用 output='log' 等价;
         #       ROS 1 的 rosconsole 日志级别在 Foxy 没有可用等价写法
