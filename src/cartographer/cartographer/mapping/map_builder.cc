@@ -236,6 +236,10 @@ void MapBuilder::SerializeState(bool include_unfinished_submaps,
 // 将数据进行压缩,并保存到文件中
 bool MapBuilder::SerializeStateToFile(bool include_unfinished_submaps,
                                       const std::string& filename) {
+  // FINISHED is set inside a work item *before* its optimization runs.
+  // The ROS write_state callback holds the input lock. Drain queued solves
+  // and pending constraints before opening the output, without a new solve.
+  pose_graph_->WaitForAllComputations();
   io::ProtoStreamWriter writer(filename);
   io::WritePbStream(*pose_graph_, all_trajectory_builder_options_, &writer,
                     include_unfinished_submaps);

@@ -53,6 +53,9 @@ class PoseGraph : public PoseGraphInterface {
     common::Time time;
   };
 
+  // The caller must serialize sensor input with the file snapshot.
+  virtual void WaitForAllComputations() = 0;
+
   PoseGraph() {}
   ~PoseGraph() override {}
 

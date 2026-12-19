@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "cartographer/mapping/internal/2d/tail_delta.h"
 #include <cstdio>
 #include <functional>
 #include <iomanip>
@@ -1279,6 +1280,37 @@ void PoseGraph2D::RunOptimization() {
   // 更新data_.landmark_nodes
   for (const auto& landmark : optimization_problem_->landmark_data()) {
     data_.landmark_nodes[landmark.first].global_landmark_pose = landmark.second;
+  }
+
+  // The old cache still represents what RViz saw, including extrapolated
+  // poses for submaps not present in the previous optimization.
+  for (const int id : submap_data.trajectory_ids()) {
+    const auto state = data_.trajectories_state.find(id);
+    if (state == data_.trajectories_state.end() ||
+        state->second.state != TrajectoryState::FINISHED) continue;
+    const auto begin = submap_data.BeginOfTrajectory(id);
+    auto it = submap_data.EndOfTrajectory(id);
+    if (it == begin) continue;
+    --it;
+    for (int n = 0; n < 3 && it != begin; ++n) {
+      const auto right = it->id;
+      const auto left = (--it)->id;
+      const auto a = GetSubmapDataUnderLock(left);
+      const auto b = GetSubmapDataUnderLock(right);
+      if (!a.submap || !b.submap) continue;
+      const auto delta = CompareSubmapPair(
+          transform::Project2D(a.pose), transform::Project2D(b.pose),
+          submap_data.at(left).global_pose, submap_data.at(right).global_pose);
+      std::ostringstream message;
+      message << "SUBMAP_TAIL trajectory=" << id << " pair=" << left.submap_index
+              << "/" << right.submap_index << " delta_m=" << delta.meters
+              << " delta_deg=" << delta.degrees;
+      if (delta.warning()) {
+        LOG(WARNING) << message.str() << (delta.severe() ? " REVIEW_MAP" : " CHECK");
+      } else {
+        LOG(INFO) << message.str();
+      }
+    }
   }
 
   // 更新所有submap的位姿
