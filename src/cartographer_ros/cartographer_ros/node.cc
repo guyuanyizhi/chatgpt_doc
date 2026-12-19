@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "Eigen/Core"
+#include "std_srvs/srv/set_bool.hpp"
 #include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "cartographer/common/configuration_file_resolver.h"
@@ -329,6 +330,25 @@ Node::Node(
       [this]() { PublishConstraintList(); }));
   // 纯定位模式: 订阅 /initialpose, 收到后触发重定位
   if (node_options_.pure_location_mode) {
+    using Mode = ::std_srvs::srv::SetBool;
+    service_servers_.push_back(this->create_service<Mode>(
+        "set_hard_relocalization",
+        [this](const std::shared_ptr<Mode::Request> request,
+               std::shared_ptr<Mode::Response> response) {
+          if (!global_map_ || !map_trajectory_id_ ||
+              !trajectory_options_.trajectory_builder_options
+                   .trajectory_builder_2d_options().use_global_localization()) {
+            response->success = false;
+            response->message = "Requires frozen pbstream and PGM localization";
+            return;
+          }
+          hard_relocalization_ = request->data;
+          response->success = true;
+          response->message = request->data ?
+              "HARD: next reset starts a local-only trajectory" :
+              "SOFT: next reset starts regional map matching";
+          LOG(INFO) << response->message;
+        }));
     initial_pose_subscriber_ = this->create_subscription<
         geometry_msgs::msg::PoseWithCovarianceStamped>(
         kInitialPoseTopic, kLatestOnlyPublisherQueueSize,
@@ -1027,7 +1047,16 @@ void Node::HandleStartTrajectory(
          .mutable_initial_trajectory_pose() = initial_trajectory_pose;
   }
 
-  // 检查TrajectoryOptions是否存在2d或者3d轨迹的配置信息
+  // Check the service path too: hard trajectories need a fixed reference.
+  if (hard_relocalization_ &&
+      (!global_initial_pose || !map_trajectory_id_ ||
+       request->relative_to_trajectory_id != *map_trajectory_id_ ||
+       !trajectory_options.trajectory_builder_options.trajectory_builder_2d_options()
+            .use_global_localization())) {
+    response->status.message = "Hard mode requires an initial pose relative to the frozen map and localization options.";
+    response->status.code = ::cartographer_ros_msgs::msg::StatusCode::INVALID_ARGUMENT;
+    return;
+  }
   if (!ValidateTrajectoryOptions(trajectory_options)) {
     response->status.message = "Invalid trajectory options.";
     LOG(ERROR) << response->status.message;
@@ -1059,7 +1088,9 @@ void Node::HandleStartTrajectory(
     // 的轨迹拿不到它, 全局定位静默失效 (实测 SRC 恒为 LOCAL, global_score=0),
     // 与 node_main 里 "重定位新轨迹也会自动注入" 的注释不符。
     // 这里补上, 使两条重定位路径行为一致。
-    if (global_map_ != nullptr) {
+    if (hard_relocalization_ && global_initial_pose) {
+      map_builder_bridge_->sensor_bridge(response->trajectory_id)->EnableLocalOnly();
+    } else if (global_map_ != nullptr) {
       map_builder_bridge_->SetGlobalMap(response->trajectory_id, global_map_);
     }
     if (global_initial_pose.has_value()) {
@@ -1098,6 +1129,8 @@ void Node::StartTrajectoryWithDefaultTopics(
   const int id = AddTrajectory(options);
   if (global_map_) map_builder_bridge_->SetGlobalMap(id, global_map_);
   if (target) map_builder_bridge_->SetPose(id, Rigid3d::Identity(), *target);
+  LOG(INFO) << "Startup active trajectory=" << id
+            << " reference=" << map_trajectory_id_.value_or(-1);
 }
 
 // 缓存启动时的轨迹配置, 重定位时复用 (避免重新 LoadOptions)
@@ -1211,7 +1244,7 @@ void Node::HandleInitialPose(
         }
       }
     }
-    // 没有冻结的地图轨迹时, 退而求其次用当前活动轨迹
+    // No active trajectory fallback: the reference must survive the reset.
   }  // 释放 mutex_, 避免与后台线程(持 pose_graph 锁)互相等待造成死锁
 
   if (relative_to_trajectory_id < 0) {
@@ -1235,7 +1268,12 @@ void Node::HandleInitialPose(
     return;
   }
 
-  // Step: 2 冻结当前活动轨迹 (停止它接收传感器数据, 释放话题),
+  if (hard_relocalization_) {
+    ::std_msgs::msg::String state;
+    state.data = "HARD_INITIALIZING";
+    tracking_state_publisher_->publish(state);
+  }
+  // Step: 2 结束当前活动轨迹 (停止它接收传感器数据, 释放话题),
   // 并立即删除 (本轮 Finish 的旧轨迹不留).
   {
     std::vector<int> finished_now;
@@ -1309,7 +1347,9 @@ void Node::HandleInitialPose(
   // 搜索中心从此处按局部预测的运动量更新
   // 给新轨迹注入全局栅格地图, 启用全局定位
   // (每帧点云在全局地图上匹配打分, 分数高用全局定位, 低用局部定位)
-  if (global_map_ != nullptr) {
+  if (hard_relocalization_) {
+    map_builder_bridge_->sensor_bridge(new_trajectory_id)->EnableLocalOnly();
+  } else if (global_map_ != nullptr) {
     map_builder_bridge_->SetGlobalMap(new_trajectory_id, global_map_);
   }
   // SetGlobalMap 必须先于 SetPose: SetGlobalMap 会重置全局定位状态，若顺序
@@ -1318,7 +1358,9 @@ void Node::HandleInitialPose(
       new_trajectory_id, ::cartographer::transform::Rigid3d::Identity(), pose);
   // PublishLocalTrajectoryData initializes the TF extrapolator from the
   // first SLAM result. A delayed scan may predate the reset callback.
-  LOG(INFO) << "Started relocalization trajectory " << new_trajectory_id
+  LOG(INFO) << (hard_relocalization_ ? "HARD" : "SOFT")
+            << " reference=" << relative_to_trajectory_id
+            << " active=" << new_trajectory_id
             << " at map pose (" << msg->pose.pose.position.x << ", "
             << msg->pose.pose.position.y << ")";
 }
@@ -1745,7 +1787,9 @@ void Node::LoadState(const std::string& state_filename,
   }
 
   if (map_trajectory_id_.has_value()) {
-    LOG(INFO) << "Using trajectory " << *map_trajectory_id_
+    LOG(INFO) << "Loaded " << state_filename << " frozen=" << load_frozen_state
+              << " trajectories=" << trajectory_remapping.size()
+              << " using trajectory " << *map_trajectory_id_
               << " as the map frame trajectory.";
   } else {
     LOG(WARNING) << "Loaded state has no trajectory with usable pose nodes.";

@@ -287,6 +287,8 @@ class Node : public ::rclcpp::Node {
       scan_matched_point_cloud_publisher_;
 
   // These rclcpp::Service instances need to live for the lifetime of the node.
+  // Default mutually exclusive callback group serializes mode and reset callbacks.
+  bool hard_relocalization_ = false;
   std::vector<::rclcpp::ServiceBase::SharedPtr> service_servers_;
   ::rclcpp::Service<cartographer_ros_msgs::srv::SubmapQuery>::SharedPtr
       submap_query_server_;

@@ -79,6 +79,7 @@
        漏声明。rosdep 只按 package.xml 装依赖, 少了它们在新机器上 colcon build
        会直接失败 (找不到包), 故补齐。 -->
   <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>rosbag2_cpp</depend>
   <depend>rosgraph_msgs</depend>
   <depend>sensor_msgs</depend>

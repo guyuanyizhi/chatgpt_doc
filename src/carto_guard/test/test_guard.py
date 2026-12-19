@@ -292,3 +292,17 @@ def test_diagonal_wall_requires_spatially_distinct_evidence():
     assert not grid.wall_conflict(ids, cells, start, np.vstack([ends, ends[0]]))
     ends[:6] = cells + 0.5 + [2, -2]
     assert not grid.wall_conflict(ids, cells, start, ends)
+
+
+def test_hard_mode_never_requests_recovery():
+    from carto_guard.core import HARD_STATES, combined_state, RecoveryInterlock
+
+    lock = RecoveryInterlock()
+    lock.armed = False
+    for state in HARD_STATES:
+        for i in range(12):
+            assert combined_state(state, "LOST", 0.1) == state
+            lock.observe(i * 0.1, combined_state(state, None, 0.1))
+        assert not lock.armed and lock.healthy == 0
+        assert combined_state(state, None, 0.7) == "SENSOR_ERROR"
+    assert combined_state("TRACKING", "TRACKING", 0.1) == "TRACKING"

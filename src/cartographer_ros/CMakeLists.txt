@@ -48,6 +48,7 @@ find_package(pcl_conversions REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
@@ -135,6 +136,7 @@ ament_target_dependencies(${PROJECT_NAME} PUBLIC
   rclcpp
   sensor_msgs
   std_msgs
+  std_srvs
   tf2
   tf2_eigen
   tf2_msgs
@@ -293,6 +295,7 @@ ament_export_dependencies(
   rosgraph_msgs
   sensor_msgs
   std_msgs
+  std_srvs
   tf2
   tf2_eigen
   tf2_msgs

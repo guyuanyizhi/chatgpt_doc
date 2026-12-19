@@ -105,6 +105,7 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
   }
 
   // 重定位设置的绝对位姿直接转发给 wrapped trajectory builder
+  void EnableLocalOnly() override { wrapped_trajectory_builder_->EnableLocalOnly(); }
   const char* TrackingState() const override {
     return wrapped_trajectory_builder_->TrackingState();
   }

@@ -59,7 +59,14 @@ class PoseExtrapolator : public PoseExtrapolatorInterface {
   void AddPose(common::Time time, const transform::Rigid3d& pose) override;
 
   // Only use recent, time-ordered wheel samples for corridor constraints.
+  // Only call on accepted, non-degenerate local scan matches.
+  void CheckWheelAgreement(common::Time time, const Eigen::Vector3d& position);
+
   bool HasFreshOdometry(common::Time time) const {
+    return !wheel_suspect_ && HasRecentWheelPair(time);
+  }
+
+  bool HasRecentWheelPair(common::Time time) const {
     if (odometry_data_.size() < 2 || !linear_velocity_from_odometry_.allFinite())
       return false;
     const double age = common::ToSeconds(time - odometry_data_.back().time);
@@ -114,6 +121,9 @@ class PoseExtrapolator : public PoseExtrapolatorInterface {
   std::unique_ptr<ImuTracker> extrapolation_imu_tracker_; // 用于预测姿态的ImuTracker
   TimedPose cached_extrapolated_pose_;
 
+  int disagreement_ = 0;
+  int agreement_ = 0;
+  bool wheel_suspect_ = false;
   std::deque<sensor::OdometryData> odometry_data_;
   Eigen::Vector3d linear_velocity_from_odometry_ = Eigen::Vector3d::Zero();
   Eigen::Vector3d angular_velocity_from_odometry_ = Eigen::Vector3d::Zero();

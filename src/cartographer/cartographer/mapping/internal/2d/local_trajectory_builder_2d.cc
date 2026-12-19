@@ -94,7 +94,7 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
     const common::Time time, const transform::Rigid2d& pose_prediction,
     const transform::Rigid3d& locale_in_global,
     const sensor::PointCloud& filtered_gravity_aligned_point_cloud) {
-  const bool guarded = options_.use_global_localization() && global_map_;
+  const bool guarded = local_only_ || (options_.use_global_localization() && global_map_);
   // One local solve per scan. No PGM evidence is used for this estimate.
   auto& maps = guarded ? *rolling_ : active_submaps_;
   const auto submaps = maps.submaps();
@@ -246,6 +246,10 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
     last_pose_source_ = PoseSource::kExtrapolation;
     return absl::make_unique<transform::Rigid2d>(pose_prediction);
   }
+  if (guarded && degeneracy.valid && !is_long_corridor_) {
+    extrapolator_->CheckWheelAgreement(
+        time, transform::Embed3D(*pose_observation).translation());
+  }
   last_pose_source_ = PoseSource::kLocal;
   if (options_.log_match_source()) {
     LOG_EVERY_N(INFO, 30) << "SRC=LOCAL pose=" << *pose_observation
@@ -367,7 +371,7 @@ sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
 // 单帧有效结果只建立候选; 连续 kGlobalLockStableFrames 个搜索帧在全球系
 // 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
 void LocalTrajectoryBuilder2D::ResetRolling() {
-  if (global_map_ && options_.use_global_localization()) {
+  if (local_only_ || (global_map_ && options_.use_global_localization())) {
     rolling_.reset(new ActiveSubmaps2D(options_.submaps_options()));
     rolling_filter_.reset(new MotionFilter(options_.motion_filter_options()));
   }
@@ -554,6 +558,12 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
     RegisterGlobalMatchFailure();
     return nullptr;
   }
+  if (relocation_active_ &&
+      !common::ConsistentCandidate(global_pose_prediction, *global_pose_observation,
+                                   .35, .52)) {
+    RegisterGlobalMatchFailure();
+    return nullptr;
+  }
   if (options_.use_long_corridor_handling()) {
     if (!geometry.valid) {
       RegisterGlobalMatchFailure();
@@ -700,7 +710,7 @@ void LocalTrajectoryBuilder2D::SetPose(
   last_accepted_pose_ = transform::Project2D(pose);
   has_accepted_pose_ = true;
   pending_set_pose_ = true;
-  relocation_active_ = options_.use_global_localization() && global_map_ != nullptr;
+  relocation_active_ = !local_only_ && options_.use_global_localization() && global_map_ != nullptr;
   is_global_match_ = false;
   stable_global_candidate_.reset();
   stable_global_candidate_frames_ = 0;
@@ -708,7 +718,7 @@ void LocalTrajectoryBuilder2D::SetPose(
   global_search_fail_streak_ = 0;
   last_matching_time_.reset();
   // Preserve the legacy warm-up only for trajectories without PGM matching.
-  force_insert_remaining_ = relocation_active_ ? 0 : 50;
+  force_insert_remaining_ = (local_only_ || relocation_active_) ? 0 : 50;
   simular_valid_ = force_insert_remaining_ == 0;
 }
 
@@ -928,7 +938,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
 
   // local map frame <- gravity-aligned frame
   // Local scan matching always precedes scheduled absolute correction.
-  const bool guarded = options_.use_global_localization() && global_map_;
+  const bool guarded = local_only_ || (options_.use_global_localization() && global_map_);
   const bool gap = guarded && last_matching_time_ &&
       common::ToSeconds(time - *last_matching_time_) > 1.;
   if (gap) {
@@ -975,9 +985,18 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
       ++local_updates_;
     }
     if (bootstrap) last_pose_source_ = PoseSource::kExtrapolation;
-    *pose_estimate_2d = FuseGlobal(time, *pose_estimate_2d, locale_in_global,
-                                  filtered_gravity_aligned_point_cloud,
-                                  &allow_insertion);
+    if (local_only_) {
+      // The graph supplies only the fixed initial map transform. No nodes
+      // means no cross-trajectory constraints against the frozen pbstream.
+      last_matching_time_ = time;
+      tracking_state_ = bootstrap ? "HARD_INITIALIZING" :
+          (allow_insertion ? "HARD_LOCAL" : "HARD_DEGRADED");
+      allow_insertion = false;
+    } else {
+      *pose_estimate_2d = FuseGlobal(time, *pose_estimate_2d, locale_in_global,
+                                    filtered_gravity_aligned_point_cloud,
+                                    &allow_insertion);
+    }
   }
   const transform::Rigid3d pose_estimate =
       transform::Embed3D(*pose_estimate_2d) * gravity_alignment;

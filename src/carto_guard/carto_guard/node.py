@@ -27,6 +27,7 @@ from .core import (
     Audit,
     RollingGrid,
     combined_state,
+    HARD_STATES,
     valid_result,
 )
 
@@ -92,6 +93,11 @@ class Monitor(Node):
         self.guard.cancel()
 
     def on_frontend(self, msg):
+        if msg.data in HARD_STATES and self.frontend not in HARD_STATES:
+            for job in (self.audit_job, self.future):
+                if job is not None:
+                    job.cancel()
+            self.guard = Guard()
         self.frontend, self.frontend_time = msg.data, time.monotonic()
         if msg.data != "TRACKING":
             self.interlock.interrupt()
@@ -209,6 +215,8 @@ class Monitor(Node):
             pass
         if len(keep) < 60:
             return None
+        if self.frontend in HARD_STATES:
+            return points, None, None, origin
         pose = planar(self.buf.lookup_transform(self.frame, self.tracking, t).transform)
         if not np.isfinite(pose).all():
             return None
@@ -296,6 +304,12 @@ class Monitor(Node):
             self.report("DEGRADED", reason="invalid_scan")
             return
         points, score, current_pose, origin = observation
+        if score is None:
+            state = combined_state(self.frontend, None, now - self.frontend_time)
+            self.invalidate()
+            self.interlock.observe(now, state)
+            self.report(state, frontend=self.frontend, global_matching=False)
+            return
         scan_state = self.guard.update(score)
         state = combined_state(self.frontend, scan_state, now - self.frontend_time)
         if state == "TRACKING":

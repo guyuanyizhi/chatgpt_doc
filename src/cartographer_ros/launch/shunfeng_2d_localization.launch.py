@@ -104,7 +104,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'global_map_pgm',
             default_value='/home/senad/cartographer_detailed_comments_ws/maps/shunfeng_map',
-            description='全局栅格地图 PGM 路径 (不含扩展名), 空则不启用全局定位'),
+            description='全局栅格地图 PGM 路径 (不含扩展名), 仓库定位必须提供'),
         DeclareLaunchArgument(
             'minloglevel', default_value='0',
             description='glog 日志级别: 0=INFO 1=WARNING 2=ERROR'),
@@ -166,7 +166,8 @@ def generate_launch_description():
             arguments=[
                 '-configuration_directory', configuration_directory,
                 '-configuration_basename', configuration_basename,
-                '-load_state_filename', load_state_filename,
+                ['--load_state_filename=', load_state_filename],
+                '--load_frozen_state=true',
                 ['--global_map_pgm=', global_map_pgm],
                 ['--minloglevel=', minloglevel],
             ],

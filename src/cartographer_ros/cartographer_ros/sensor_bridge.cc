@@ -106,16 +106,11 @@ void SensorBridge::HandleLandmarkMessage(
 
 std::unique_ptr<carto::sensor::ImuData> SensorBridge::ToImuData(
     const sensor_msgs::msg::Imu::ConstSharedPtr& msg) {
-  CHECK_NE(msg->linear_acceleration_covariance[0], -1)
-      << "Your IMU data claims to not contain linear acceleration measurements "
-         "by setting linear_acceleration_covariance[0] to -1. Cartographer "
-         "requires this data to work. See "
-         "http://docs.ros.org/api/sensor_msgs/html/msg/Imu.html.";
-  CHECK_NE(msg->angular_velocity_covariance[0], -1)
-      << "Your IMU data claims to not contain angular velocity measurements "
-         "by setting angular_velocity_covariance[0] to -1. Cartographer "
-         "requires this data to work. See "
-         "http://docs.ros.org/api/sensor_msgs/html/msg/Imu.html.";
+  if (msg->linear_acceleration_covariance[0] == -1 ||
+      msg->angular_velocity_covariance[0] == -1) {
+    LOG_EVERY_N(ERROR, 100) << "Dropping IMU packet without acceleration or gyro";
+    return nullptr;
+  }
 
   const carto::common::Time time = FromRos(msg->header.stamp);
   const auto sensor_to_tracking = tf_bridge_.LookupToTracking(

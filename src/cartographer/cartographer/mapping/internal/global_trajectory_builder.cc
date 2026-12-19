@@ -23,6 +23,7 @@
 #include "cartographer/common/time.h"
 #include "cartographer/mapping/internal/local_slam_result_data.h"
 #include "cartographer/mapping/internal/motion_filter.h"
+#include "cartographer/mapping/motion_checks.h"
 #include "cartographer/metrics/family_factory.h"
 #include "glog/logging.h"
 
@@ -127,20 +128,25 @@ class GlobalTrajectoryBuilder : public mapping::TrajectoryBuilderInterface {
   // imu数据的处理, 数据走向有两个,一个是进入前端local_trajectory_builder_,一个是进入后端pose_graph_
   void AddSensorData(const std::string& sensor_id,
                      const sensor::ImuData& imu_data) override {
+    if (!ValidImuSample(imu_data)) return;
     if (local_trajectory_builder_) {
       local_trajectory_builder_->AddImuData(imu_data);
     }
-    pose_graph_->AddImuData(trajectory_id_, imu_data);
+    if (!local_only_) pose_graph_->AddImuData(trajectory_id_, imu_data);
   }
 
   // 里程计数据的处理, 数据走向有两个,一个是进入前端local_trajectory_builder_, 一个是进入后端pose_graph_
   // 加入到后端之前, 先做一个距离的计算, 只有时间,移动距离,角度 变换量大于阈值才加入到后端中
   void AddSensorData(const std::string& sensor_id,
                      const sensor::OdometryData& odometry_data) override {
-    CHECK(odometry_data.pose.IsValid()) << odometry_data.pose;
+    if (!ValidWheelPose(odometry_data)) return;
     if (local_trajectory_builder_) {
       local_trajectory_builder_->AddOdometryData(odometry_data);
     }
+    if (local_only_) return;
+    if (previous_wheel_ && !PlausibleWheelStep(*previous_wheel_, odometry_data))
+      return;
+    previous_wheel_ = odometry_data;
     // TODO(MichaelGrupp): Instead of having an optional filter on this level,
     // odometry could be marginalized between nodes in the pose graph.
     // Related issue: cartographer-project/cartographer/#1768
@@ -178,6 +184,11 @@ class GlobalTrajectoryBuilder : public mapping::TrajectoryBuilderInterface {
   }
 
   // 重定位设置的绝对位姿转发给 local trajectory builder
+  void EnableLocalOnly() override {
+    local_only_ = true;
+    local_trajectory_builder_->EnableLocalOnly();
+  }
+
   const char* TrackingState() const override {
     return local_trajectory_builder_ ? local_trajectory_builder_->TrackingState() : "UNAVAILABLE";
   }
@@ -195,6 +206,8 @@ class GlobalTrajectoryBuilder : public mapping::TrajectoryBuilderInterface {
   }
 
  private:
+  bool local_only_ = false;
+  absl::optional<sensor::OdometryData> previous_wheel_;
   const int trajectory_id_;
   PoseGraph* const pose_graph_;     // 2D 位姿图
   std::unique_ptr<LocalTrajectoryBuilder> local_trajectory_builder_;  // 模板参数

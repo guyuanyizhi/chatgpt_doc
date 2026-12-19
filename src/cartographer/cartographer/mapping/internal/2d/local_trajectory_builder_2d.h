@@ -94,6 +94,10 @@ class LocalTrajectoryBuilder2D {
   // 未锁定或验证失败时仅外推，不写入活动子图。
   void SetGlobalMap(std::shared_ptr<const ProbabilityGrid> global_map);
 
+  void EnableLocalOnly() {
+    local_only_ = true;
+    ResetRolling();
+  }
   const char* TrackingState() const { return tracking_state_.load(); }
   int GlobalSearches() const { return global_searches_; }
   int LocalUpdates() const { return local_updates_; }
@@ -167,6 +171,7 @@ class LocalTrajectoryBuilder2D {
   bool ambiguous_ = false;
   double distance_without_fix_ = 0.;
   absl::optional<transform::Rigid2d> previous_local_;
+  bool local_only_ = false;
   std::atomic<const char*> tracking_state_{"INITIALIZING"};
 
   void ResetRolling();

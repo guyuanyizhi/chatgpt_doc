@@ -4,10 +4,14 @@
 
 namespace cartographer_ros {
 
-// Validate before loading trajectories. PGM-only localization is supported.
+// Validate before loading trajectories. Pure global localization needs a frozen reference.
 inline void ValidateLocalizationStartup(bool global_matching, bool has_grid,
                                         bool pure_localization, bool has_state,
                                         bool frozen) {
+  if (global_matching && pure_localization && !has_state) {
+    throw std::invalid_argument(
+        "Pure global localization requires --load_state_filename=<map.pbstream>");
+  }
   if (global_matching && !has_grid) {
     throw std::invalid_argument(
         "use_global_localization requires --global_map_pgm. "

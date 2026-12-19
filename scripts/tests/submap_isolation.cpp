@@ -79,6 +79,16 @@ int main(int argc, char** argv) {
     if (!result) throw std::runtime_error("No tracking output");
     return std::move(result->insertion_result);
   };
+  LocalTrajectoryBuilder2D hard(options, {"scan"});
+  hard.EnableLocalOnly();
+  hard.SetPose(id, id);
+  for (int i = 0; i < 40; ++i) {
+    if (i == 20) tick += 15;  // surviving a scan gap must not re-enable matching
+    if (feed(hard, true)) throw std::runtime_error("Hard trajectory wrote a graph node");
+  }
+  if (hard.GlobalSearches() || hard.LocalUpdates() < 2 ||
+      std::string(hard.TrackingState()) != "HARD_LOCAL")
+    throw std::runtime_error("Hard trajectory failed to remain local");
   LocalTrajectoryBuilder2D mapping(options, {"scan"});
   if (!feed(mapping,true)) throw std::runtime_error("Grid-free bootstrap failed");
   LocalTrajectoryBuilder2D loc(options, {"scan"});
@@ -191,6 +201,41 @@ int main(int argc, char** argv) {
   if ((corrected.translation()-Eigen::Vector2d(.2,.04)).norm()>1e-6 ||
       std::abs(corrected.rotation().angle()-.03)>1e-6)
     throw std::runtime_error("Directional wheel constraint failed");
+  const auto late = t + common::FromSeconds(.6);
+  if (wheel.ExtrapolatePose(late).translation().norm() > 1e-6)
+    throw std::runtime_error("Stale wheel velocity still drives prediction");
+  PoseExtrapolator faults(common::FromSeconds(.001), 10.);
+  faults.AddPose(t, id);
+  faults.AddOdometryData({t, id});
+  faults.AddOdometryData({t, transform::Rigid3d::Translation({100.,0.,0.})});
+  faults.AddOdometryData({now, transform::Rigid3d::Translation({20.,0.,0.})});
+  if (faults.HasFreshOdometry(now) || faults.ExtrapolatePose(now).translation().norm() > 1e-6)
+    throw std::runtime_error("Encoder discontinuity accepted");
+  faults.AddOdometryData({t+common::FromSeconds(.3), id});
+  faults.AddOdometryData({t+common::FromSeconds(.4), id});
+  if (!faults.HasFreshOdometry(t+common::FromSeconds(.4)))
+    throw std::runtime_error("Wheel failed to recover");
+  PoseExtrapolator slip(common::FromSeconds(.001), 10.);
+  slip.AddPose(t, id);
+  slip.AddOdometryData({t, id});
+  for (int i = 1; i <= 8; ++i) {
+    const auto ts = t + common::FromSeconds(.1 * i);
+    slip.AddOdometryData({ts, transform::Rigid3d::Translation(
+        {.1 * std::min(i, 3), 0., 0.})});
+    slip.CheckWheelAgreement(ts, Eigen::Vector3d::Zero());
+    if (slip.HasFreshOdometry(ts) != (i < 3 || i == 8))
+      throw std::runtime_error("Wheel disagreement hysteresis failed");
+    slip.AddPose(ts, id);
+  }
+  PoseExtrapolator gyro(common::FromSeconds(.001), 10.);
+  gyro.AddPose(t, id);
+  gyro.AddImuData({t, {0.,0.,9.81}, {0.,0.,1.}});
+  gyro.AddImuData({t, {0.,0.,9.81}, {0.,0.,4.}});
+  gyro.AddImuData({now, {0.,0.,9.81}, {0.,0.,NAN}});
+  gyro.AddImuData({t+common::FromSeconds(.3), {0.,0.,0.}, {0.,0.,5.}});
+  const double yaw = transform::Project2D(gyro.ExtrapolatePose(late)).rotation().angle();
+  if (!std::isfinite(yaw) || std::abs(yaw - .25) > 1e-6)
+    throw std::runtime_error("Stale or invalid gyro affected prediction");
   std::cout << "PASS: 5 cm wall, repeated geometry, wheel freshness and weak axis\n";
   if (grid->ToProto().SerializeAsString() != original)
     throw std::runtime_error("Reference grid modified");

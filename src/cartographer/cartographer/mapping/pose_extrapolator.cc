@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "absl/memory/memory.h"
+#include "cartographer/mapping/motion_checks.h"
 #include "cartographer/transform/transform.h"
 #include "glog/logging.h"
 
@@ -44,6 +45,10 @@ std::unique_ptr<PoseExtrapolator> PoseExtrapolator::InitializeWithImu(
     const double imu_gravity_time_constant, const sensor::ImuData& imu_data) {
   auto extrapolator = absl::make_unique<PoseExtrapolator>(
       pose_queue_duration, imu_gravity_time_constant);
+  if (!ValidImuSample(imu_data)) {
+    extrapolator->AddPose(imu_data.time, transform::Rigid3d::Identity());
+    return extrapolator;
+  }
   extrapolator->AddImuData(imu_data);
   extrapolator->imu_tracker_ =
       absl::make_unique<ImuTracker>(imu_gravity_time_constant, imu_data.time);
@@ -124,6 +129,33 @@ void PoseExtrapolator::AddPose(const common::Time time,
   extrapolation_imu_tracker_ = absl::make_unique<ImuTracker>(*imu_tracker_);
 }
 
+void PoseExtrapolator::CheckWheelAgreement(
+    common::Time time, const Eigen::Vector3d& position) {
+  if (timed_pose_queue_.empty() || !HasRecentWheelPair(time)) {
+    disagreement_ = agreement_ = 0;
+    return;
+  }
+  const auto& last = timed_pose_queue_.back();
+  const double dt = common::ToSeconds(time - last.time);
+  if (dt < .015 || dt > .25) {
+    disagreement_ = agreement_ = 0;
+    return;
+  }
+  const Eigen::Vector2d wheel = dt * linear_velocity_from_odometry_.head<2>();
+  const Eigen::Vector2d scan = (position - last.pose.translation()).head<2>();
+  const double error = (scan - wheel).norm();
+  const double scale = std::max(scan.norm(), wheel.norm());
+  disagreement_ = error > .015 + .30 * scale ? disagreement_ + 1 : 0;
+  agreement_ = error < .010 + .15 * scale ? agreement_ + 1 : 0;
+  if (!wheel_suspect_ && disagreement_ >= 3) {
+    wheel_suspect_ = true;
+    LOG(WARNING) << "Wheel/scan disagreement: suspending wheel prediction";
+  } else if (wheel_suspect_ && agreement_ >= 5) {
+    wheel_suspect_ = false;
+    LOG(INFO) << "Wheel/scan agreement restored";
+  }
+}
+
 // 向imu数据队列中添加imu数据,并进行数据队列的修剪
 void PoseExtrapolator::AddImuData(const sensor::ImuData& imu_data) {
   // 实时播放bag时, IMU消息到达顺序可能与时间戳不一致, 出现时间回退
@@ -134,6 +166,11 @@ void PoseExtrapolator::AddImuData(const sensor::ImuData& imu_data) {
         << "PoseExtrapolator::AddImuData: time goes backwards ("
         << timed_pose_queue_.back().time << " -> " << imu_data.time
         << "), dropping out-of-order data.";
+    return;
+  }
+  if (!ValidImuSample(imu_data) ||
+      (!imu_data_.empty() && imu_data.time <= imu_data_.back().time)) {
+    LOG_EVERY_N(WARNING, 100) << "Invalid or non-increasing IMU sample";
     return;
   }
   imu_data_.push_back(imu_data);
@@ -152,6 +189,21 @@ void PoseExtrapolator::AddOdometryData(
         << timed_pose_queue_.back().time << " -> " << odometry_data.time
         << "), dropping out-of-order data.";
     return;
+  }
+  if (!odometry_data_.empty() && odometry_data.time <= odometry_data_.back().time)
+    return;
+  if (!ValidWheelPose(odometry_data) ||
+      (!odometry_data_.empty() &&
+       !PlausibleWheelStep(odometry_data_.back(), odometry_data))) {
+    LOG_EVERY_N(WARNING, 100) << "Encoder discontinuity, dropping wheel history";
+    odometry_data_.clear();
+    disagreement_ = agreement_ = 0;
+    return;
+  }
+  if (!odometry_data_.empty() &&
+      common::ToSeconds(odometry_data.time - odometry_data_.back().time) > .5) {
+    odometry_data_.clear();
+    disagreement_ = agreement_ = 0;
   }
   odometry_data_.push_back(odometry_data);
 
@@ -315,7 +367,7 @@ void PoseExtrapolator::AdvanceImuTracker(const common::Time time,
     imu_tracker->AddImuLinearAccelerationObservation(Eigen::Vector3d::UnitZ());
     // 只能依靠其他方式得到的角速度进行测量值的更新
     imu_tracker->AddImuAngularVelocityObservation(
-        odometry_data_.size() < 2 ? angular_velocity_from_poses_
+        !HasFreshOdometry(time) ? angular_velocity_from_poses_
                                   : angular_velocity_from_odometry_);
     return;
   }
@@ -337,9 +389,20 @@ void PoseExtrapolator::AdvanceImuTracker(const common::Time time,
       });
 
   // 然后依次对imu数据进行预测, 以及添加观测, 直到imu_data_的时间大于等于time截止
+  // Clip the previous gyro hold even when the gap ends inside this call.
+  const auto advance = [&](common::Time target) {
+    if (it != imu_data_.begin()) {
+      const auto expiry = std::prev(it)->time + common::FromSeconds(.25);
+      if (target > expiry) {
+        if (imu_tracker->time() < expiry) imu_tracker->Advance(expiry);
+        imu_tracker->AddImuAngularVelocityObservation(Eigen::Vector3d::Zero());
+      }
+    }
+    imu_tracker->Advance(target);
+  };
   while (it != imu_data_.end() && it->time < time) {
     // 预测出当前时刻的姿态与重力方向
-    imu_tracker->Advance(it->time);
+    advance(it->time);
     // 根据线速度的观测,更新重力的方向,并根据重力的方向对上一时刻预测的姿态进行校准
     imu_tracker->AddImuLinearAccelerationObservation(it->linear_acceleration);
     // 更新角速度观测
@@ -347,7 +410,7 @@ void PoseExtrapolator::AdvanceImuTracker(const common::Time time,
     ++it;
   }
   // 最后将imu_tracker的状态预测到time时刻
-  imu_tracker->Advance(time);
+  advance(time);
 }
 
 // 计算从imu_tracker到time时刻的姿态变化量
@@ -378,7 +441,7 @@ Eigen::Vector3d PoseExtrapolator::ExtrapolateTranslation(common::Time time) {
       common::ToSeconds(time - newest_timed_pose.time);
       
   // 使用tracking frame 在 local坐标系下的线速度 乘以时间 得到平移量的预测
-  if (odometry_data_.size() < 2) {
+  if (!HasFreshOdometry(time)) {
     return extrapolation_delta * linear_velocity_from_poses_;
   }
   // 如果不使用里程计就使用通过pose计算出的线速度
@@ -401,7 +464,7 @@ PoseExtrapolator::ExtrapolatePosesWithGravity(
   }
 
   // 进行当前线速度的预测
-  const Eigen::Vector3d current_velocity = odometry_data_.size() < 2
+  const Eigen::Vector3d current_velocity = !HasFreshOdometry(times.back())
                                                ? linear_velocity_from_poses_
                                                : linear_velocity_from_odometry_;
   return ExtrapolationResult{poses, ExtrapolatePose(times.back()),

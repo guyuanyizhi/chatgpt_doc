@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+**V4.3** · [软硬重定位服务、冻结地图与轨迹编号](RELOCALIZATION.md)
+
 **当前版本** · [局部 SLAM、全局校正、部署与 CPU 对照测试](LOCAL_FIRST.md)。以下旧文档中关于未确认时仅外推的说明已被本版替代。
 
 历史设计 · [环境变化保护](ENVIRONMENT_CHANGES.md) · [写入隔离](SUBMAP_ISOLATION.md)
