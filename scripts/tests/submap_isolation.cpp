@@ -86,6 +86,9 @@ int main(int argc, char** argv) {
     if (i == 20) tick += 15;  // surviving a scan gap must not re-enable matching
     if (feed(hard, true)) throw std::runtime_error("Hard trajectory wrote a graph node");
   }
+  if (hard.MatchDiagnostics().find("\"global_score\":-1") == std::string::npos ||
+      hard.MatchDiagnostics().find("DISABLED") == std::string::npos)
+    throw std::runtime_error("Hard mode reported global evidence");
   if (hard.GlobalSearches() || hard.LocalUpdates() < 2 ||
       std::string(hard.TrackingState()) != "HARD_LOCAL")
     throw std::runtime_error("Hard trajectory failed to remain local");

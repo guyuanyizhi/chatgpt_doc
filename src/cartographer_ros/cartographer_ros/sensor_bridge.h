@@ -80,6 +80,7 @@ class SensorBridge {
   // 第一帧雷达数据到达时, 会把这个位姿传给 trajectory_builder_->SetPose,
   // 让首帧扫描匹配直接使用该位姿, 避免纯定位模式下的初始漂移。
   void EnableLocalOnly() { trajectory_builder_->EnableLocalOnly(); }
+  std::string MatchDiagnostics() const { return trajectory_builder_->MatchDiagnostics(); }
   const char* TrackingState() const { return trajectory_builder_->TrackingState(); }
 
   void SetPose(const ::cartographer::transform::Rigid3d& carto_pose,

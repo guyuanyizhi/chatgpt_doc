@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+[仓库环境诊断、独立评分与动态点过滤](SCENE_MONITOR.md)
+
 **V4.3** · [软硬重定位服务、冻结地图与轨迹编号](RELOCALIZATION.md)
 
 **当前版本** · [局部 SLAM、全局校正、部署与 CPU 对照测试](LOCAL_FIRST.md)。以下旧文档中关于未确认时仅外推的说明已被本版替代。

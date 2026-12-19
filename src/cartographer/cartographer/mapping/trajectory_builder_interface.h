@@ -135,6 +135,7 @@ class TrajectoryBuilderInterface {
   // relocation_global_target: 用户点击位置的 map 系绝对位姿
   // Set once on a new trajectory before dispatching its first sensor data.
   virtual void EnableLocalOnly() {}
+  virtual std::string MatchDiagnostics() const { return {}; }
   virtual const char* TrackingState() const { return "UNAVAILABLE"; }
 
   virtual void SetPose(const transform::Rigid3d& pose,

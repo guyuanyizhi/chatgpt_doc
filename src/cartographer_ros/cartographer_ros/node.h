@@ -282,6 +282,7 @@ class Node : public ::rclcpp::Node {
       constraint_list_publisher_;
   ::rclcpp::Publisher<::geometry_msgs::msg::PoseStamped>::SharedPtr
       tracked_pose_publisher_;
+  ::rclcpp::Publisher<::std_msgs::msg::String>::SharedPtr match_scores_publisher_;
   ::rclcpp::Publisher<::std_msgs::msg::String>::SharedPtr tracking_state_publisher_;
   ::rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
       scan_matched_point_cloud_publisher_;

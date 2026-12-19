@@ -201,6 +201,8 @@ Node::Node(
   constraint_list_publisher_ =
       this->create_publisher<::visualization_msgs::msg::MarkerArray>(
           kConstraintListTopic, kLatestOnlyPublisherQueueSize);
+  match_scores_publisher_ = this->create_publisher<::std_msgs::msg::String>(
+      "localization/match_scores", 1);
   tracking_state_publisher_ = this->create_publisher<::std_msgs::msg::String>(
       "localization/frontend_state", 1);
   // 发布tracked_pose, 默认不发布
@@ -512,6 +514,14 @@ void Node::PublishLocalTrajectoryData() {
         ::std_msgs::msg::String state;
         state.data = map_builder_bridge_->sensor_bridge(entry.first)->TrackingState();
         tracking_state_publisher_->publish(state);
+        if (match_scores_publisher_->get_subscription_count() > 0) {
+          ::std_msgs::msg::String metrics;
+          metrics.data = map_builder_bridge_->sensor_bridge(entry.first)->MatchDiagnostics();
+          if (!metrics.data.empty()) {
+            metrics.data.insert(1, "\"trajectory_id\":" + std::to_string(entry.first) + ",");
+            match_scores_publisher_->publish(metrics);
+          }
+        }
       }
       // 有订阅才发布scan_matched_point_cloud
       // ROS 2: publisher 的订阅计数用 get_subscription_count()

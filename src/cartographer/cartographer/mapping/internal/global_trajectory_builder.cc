@@ -189,6 +189,9 @@ class GlobalTrajectoryBuilder : public mapping::TrajectoryBuilderInterface {
     local_trajectory_builder_->EnableLocalOnly();
   }
 
+  std::string MatchDiagnostics() const override {
+    return local_trajectory_builder_ ? local_trajectory_builder_->MatchDiagnostics() : "";
+  }
   const char* TrackingState() const override {
     return local_trajectory_builder_ ? local_trajectory_builder_->TrackingState() : "UNAVAILABLE";
   }

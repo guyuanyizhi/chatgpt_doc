@@ -18,6 +18,8 @@
 #define CARTOGRAPHER_MAPPING_INTERNAL_2D_LOCAL_TRAJECTORY_BUILDER_2D_H_
 
 #include <atomic>
+#include <string>
+#include "cartographer/mapping/internal/2d/scene_monitor.h"
 #include <chrono>
 #include <memory>
 
@@ -98,6 +100,10 @@ class LocalTrajectoryBuilder2D {
     local_only_ = true;
     ResetRolling();
   }
+  std::string MatchDiagnostics() const {
+    auto snapshot = std::atomic_load(&diagnostics_);
+    return snapshot ? *snapshot : "";
+  }
   const char* TrackingState() const { return tracking_state_.load(); }
   int GlobalSearches() const { return global_searches_; }
   int LocalUpdates() const { return local_updates_; }
@@ -171,6 +177,9 @@ class LocalTrajectoryBuilder2D {
   bool ambiguous_ = false;
   double distance_without_fix_ = 0.;
   absl::optional<transform::Rigid2d> previous_local_;
+  TransientReturns transient_;
+  SceneWindow scene_;
+  std::shared_ptr<const std::string> diagnostics_;
   bool local_only_ = false;
   std::atomic<const char*> tracking_state_{"INITIALIZING"};
 

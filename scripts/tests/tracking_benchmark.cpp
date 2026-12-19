@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
   auto dict = common::LuaParameterDictionary::NonReferenceCounted(lua.str(), nullptr);
   auto options = CreateLocalTrajectoryBuilderOptions2D(dict.get());
   options.set_use_imu_data(true);
+  options.set_use_dynamic_object_removal(true);
   options.set_use_local_match_scoring(true);
   options.set_local_score_threshold(.25);
   options.set_use_global_localization(true);
@@ -47,7 +48,7 @@ int main(int argc, char** argv) {
     for (int y = 0; y < 240; ++y)
       if (!grid->IsKnown({x,y})) grid->SetProbability({x,y}, .1f);
   const auto id = transform::Rigid3d::Identity();
-  for (int mode = 0; mode < 3; ++mode) {
+  for (int mode = 0; mode < 4; ++mode) {
     LocalTrajectoryBuilder2D loc(options, {"scan"});
     loc.SetGlobalMap(grid);
     loc.SetPose(id,id);
@@ -58,15 +59,33 @@ int main(int argc, char** argv) {
     const auto start = std::clock();
     for (int i = 0; i < 240; ++i) {
       const bool changed = mode == 2 && i >= 60 && i < 160;
-      const double truth = mode == 0 ? 0. : .01*std::min(120,std::max(0,i-40));
+      const double truth = (mode == 0 || mode == 3) ? 0. : .01*std::min(120,std::max(0,i-40));
       const auto t = common::FromUniversal(1000000000LL+i*500000LL);
       loc.AddImuData({t,{0.,0.,9.81},{0.,0.,0.}});
       loc.AddOdometryData({t,transform::Rigid3d::Translation({1.08*truth,0.,0.})});
       auto cloud = changed ? bad : good;
+      if (mode == 3 && i >= 60 && i <= 65) {
+        for (int j = 0; j < 30; ++j)
+          cloud[j].position *= 0.5f;
+      }
       for (auto& hit : cloud) hit.position.x() -= truth;
       auto result = loc.AddRangeData("scan",id,{t,Eigen::Vector3f::Zero(),cloud,{}});
       if (!result) throw std::runtime_error("Missing pose");
 #ifndef CARTO_PREVIOUS_FRONTEND
+      const auto report = loc.MatchDiagnostics();
+      if (mode == 3 && i >= 60 && i <= 65) {
+        const auto expected = i < 62 ? "\"filtered\":30}" : "\"filtered\":0}";
+        if (report.find(expected) == std::string::npos ||
+            result->range_data_in_local.returns.size() != 180)
+          throw std::runtime_error("Transient filtering or obstacle publication failed");
+      }
+      if (mode == 2 && i == 60 && report.find("\"filtered\":0}") == std::string::npos)
+        throw std::runtime_error("Mass filtering fallback failed");
+      if ((mode == 2 && (i == 89 || i == 159) &&
+           report.find("CHANGE_SUSPECTED") == std::string::npos) ||
+          (i == 219 && report.find("CONSISTENT") == std::string::npos) ||
+          (mode != 2 && report.find("CHANGE_SUSPECTED") != std::string::npos))
+        throw std::runtime_error("Incorrect environment evidence");
       if (i == 59) private_at_entry = loc.LocalUpdates();
       if (i == 159) private_at_exit = loc.LocalUpdates();
       if (changed && std::string(loc.TrackingState()) == "LOCAL_TRACKING")

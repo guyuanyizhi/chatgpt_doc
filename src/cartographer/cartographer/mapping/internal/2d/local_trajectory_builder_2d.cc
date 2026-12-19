@@ -15,6 +15,8 @@
  */
 
 #include "cartographer/mapping/internal/2d/local_trajectory_builder_2d.h"
+#include <sstream>
+#include <locale>
 
 #include <limits>
 #include <memory>
@@ -371,6 +373,9 @@ sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
 // 单帧有效结果只建立候选; 连续 kGlobalLockStableFrames 个搜索帧在全球系
 // 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
 void LocalTrajectoryBuilder2D::ResetRolling() {
+  scene_ = SceneWindow();
+  transient_ = TransientReturns();
+  std::atomic_store(&diagnostics_, std::shared_ptr<const std::string>());
   if (local_only_ || (global_map_ && options_.use_global_localization())) {
     rolling_.reset(new ActiveSubmaps2D(options_.submaps_options()));
     rolling_filter_.reset(new MotionFilter(options_.motion_filter_options()));
@@ -951,9 +956,29 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
     stable_global_candidate_frames_ = 0;
   }
   const bool bootstrap = guarded && rolling_->submaps().empty();
-  std::unique_ptr<transform::Rigid2d> pose_estimate_2d =
-      ScanMatch(time, pose_prediction, locale_in_global,
-                filtered_gravity_aligned_point_cloud);
+  const auto reference = guarded && !bootstrap ? rolling_->submaps().front() : nullptr;
+  const auto& raw = filtered_gravity_aligned_point_cloud;
+  sensor::PointCloud clean;
+  sensor::RangeData clean_ranges;
+  size_t suspects = 0;
+  bool filter = false;
+  if (reference && options_.use_dynamic_object_removal()) {
+    const auto keep = [&](const sensor::RangefinderPoint& hit) {
+      return !transient_.Suspect(time, *reference->grid(),
+          pose_prediction * hit.position.head<2>().cast<double>());
+    };
+    clean = raw.copy_if(keep);
+    suspects = raw.size() - clean.size();
+    if (suspects && clean.size() >= 16 && clean.size()*2 >= raw.size()) {
+      clean_ranges = {gravity_aligned_range_data.origin,
+                      gravity_aligned_range_data.returns.copy_if(keep),
+                      gravity_aligned_range_data.misses};
+      filter = clean_ranges.returns.size() * 2 >= gravity_aligned_range_data.returns.size();
+    }
+  }
+  const auto& matching = filter ? clean : raw;
+  const auto& insertion = filter ? clean_ranges : gravity_aligned_range_data;
+  auto pose_estimate_2d = ScanMatch(time, pose_prediction, locale_in_global, matching);
 
   if (pose_estimate_2d == nullptr) {
     LOG(WARNING) << "Scan matching failed.";
@@ -965,6 +990,12 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   extrapolator_->AddPose(time, rolling_pose);
   bool allow_insertion = last_pose_source_ != PoseSource::kExtrapolation;
   if (guarded) {
+    // Evaluate raw evidence before writing this scan into either submap.
+    const double local_score = reference ? real_time_correlative_scan_matcher_
+        .OneShotMatchScore(*pose_estimate_2d, raw, *reference->grid()).score : -1.;
+    const bool local_ok = reference && allow_insertion;
+    if (allow_insertion && options_.use_dynamic_object_removal())
+      transient_.Remember(time, *pose_estimate_2d, raw);
     if (allow_insertion) {
       rejected_local_ = 0;
     } else {
@@ -974,13 +1005,15 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
     // Seed a fresh private grid after three misses. Never certify that seed.
     const bool reseed = rejected_local_ >= 3;
     if (reseed) {
+      transient_ = TransientReturns();
+      scene_ = SceneWindow();
       rolling_.reset(new ActiveSubmaps2D(options_.submaps_options()));
       rolling_filter_.reset(new MotionFilter(options_.motion_filter_options()));
       rejected_local_ = 0;
     }
     if ((allow_insertion || reseed) &&
         !rolling_filter_->IsSimilar(time, rolling_pose)) {
-      rolling_->InsertRangeData(TransformRangeData(gravity_aligned_range_data,
+      rolling_->InsertRangeData(TransformRangeData(insertion,
           transform::Embed3D(pose_estimate_2d->cast<float>())));
       ++local_updates_;
     }
@@ -997,13 +1030,38 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
                                     filtered_gravity_aligned_point_cloud,
                                     &allow_insertion);
     }
+    double global_score = -1.;
+    const char* environment = "DISABLED";
+    if (!local_only_) {
+      const auto projected = transform::Project2D(locale_in_global *
+          transform::Embed3D(*pose_estimate_2d));
+      const auto evidence = real_time_correlative_scan_matcher_.OneShotMatchScore(
+          projected, raw, *global_map_);
+      global_score = evidence.score;
+      const std::string state = TrackingState();
+      environment = scene_.Observe(time, local_score, global_score, evidence.known_ratio,
+          local_ok && !is_long_corridor_ && extrapolator_->HasFreshOdometry(time) &&
+          (state == "TRACKING" || state == "LOCAL_TRACKING"));
+    }
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "{\"stamp_ticks\":" << common::ToUniversal(time)
+        << ",\"state\":\"" << TrackingState()
+        << "\",\"environment\":\"" << environment
+        << "\",\"nodes\":" << scene_.size()
+        << ",\"local_score\":" << local_score
+        << ",\"global_score\":" << global_score
+        << ",\"points\":" << raw.size()
+        << ",\"suspected_dynamic\":" << suspects
+        << ",\"filtered\":" << (filter ? suspects : 0) << "}";
+    std::atomic_store(&diagnostics_, std::make_shared<const std::string>(out.str()));
   }
   const transform::Rigid3d pose_estimate =
       transform::Embed3D(*pose_estimate_2d) * gravity_alignment;
 
   // Step: 8 将 原点位于local坐标系原点处的点云 变换成 原点位于匹配后的位姿处的点云
   sensor::RangeData range_data_in_local =
-      TransformRangeData(gravity_aligned_range_data,
+      TransformRangeData(insertion,
                          transform::Embed3D(pose_estimate_2d->cast<float>()));
   
   // 只有经过匹配验证的帧才写入 submap / pose graph. 低分拒绝帧仍发布
@@ -1012,7 +1070,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   std::unique_ptr<InsertionResult> insertion_result;
   if (allow_insertion) {
     insertion_result = InsertIntoSubmap(
-        time, range_data_in_local, filtered_gravity_aligned_point_cloud,
+        time, range_data_in_local, matching,
         pose_estimate, gravity_alignment.rotation());
   } else if (last_pose_source_ == PoseSource::kExtrapolation) {
     LOG_EVERY_N(WARNING, 30)
@@ -1043,7 +1101,11 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   last_wall_time_ = wall_time;
   last_thread_cpu_time_seconds_ = thread_cpu_time_seconds;
 
-  // 返回结果 
+  // Preserve every measured obstacle in the published point cloud.
+  if (filter) {
+    range_data_in_local = TransformRangeData(gravity_aligned_range_data,
+        transform::Embed3D(pose_estimate_2d->cast<float>()));
+  }
   return absl::make_unique<MatchingResult>(
       MatchingResult{time, pose_estimate, std::move(range_data_in_local),
                      std::move(insertion_result)});
