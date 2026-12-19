@@ -75,16 +75,17 @@ def test_interlock():
 
     lock = RecoveryInterlock()
     assert lock.expired(0.0)
-    lock.observe(1.0, 0)
+    lock.observe(1.0, "LOST")
     assert not lock.expired(1.3) and lock.expired(1.9)
     assert not lock.allow(False, True, 1)
     assert not lock.allow(True, False, 1)
     assert not lock.allow(True, True, 2)
     assert not lock.allow(True, True, 0)
     lock.armed = False
-    lock.observe(2.0, 9)
+    for i in range(9):
+        lock.observe(2.0 + i * 0.1, "TRACKING")
     assert not lock.allow(True, True, 1)
-    lock.observe(2.1, 10)
+    lock.observe(2.9, "TRACKING")
     assert lock.allow(True, True, 1)
 
 
@@ -144,9 +145,12 @@ def test_audit_high_score_wrong_room():
         assert audit.status(i) == "AMBIGUOUS"
     audit.check(4, pose, (pose, 0.9, 0.25))
     assert audit.status(4) == "TRACKING"
-    assert audit.status(8) == "VERIFYING"
-    audit.check(9, wrong, (pose, 0.9, 0.25))
-    assert audit.status(9) == "AMBIGUOUS"
+    assert not audit.refresh_due(15)
+    assert audit.refresh_due(16)
+    assert audit.status(18) == "TRACKING"
+    assert audit.status(20) == "VERIFYING"
+    audit.check(21, wrong, (pose, 0.9, 0.25))
+    assert audit.status(21) == "AMBIGUOUS"
 
 
 def test_crossing_and_offset():
@@ -191,3 +195,33 @@ def test_local_only_is_not_a_global_fix_or_reset_request():
     assert combined_state("TRACKING", "LOST", 0.0) == "DEGRADED"
     assert combined_state("LOST", "LOST", 0.1) == "LOST"
     assert combined_state("TRACKING", "TRACKING", 0.2) == "TRACKING"
+
+
+def test_rearm_requires_uninterrupted_joint_tracking():
+    from carto_guard.core import RecoveryInterlock
+
+    lock = RecoveryInterlock()
+    lock.armed = False
+    for i in range(9):
+        lock.observe(i * 0.1, "TRACKING")
+    lock.observe(0.9, "AMBIGUOUS")
+    lock.observe(1.0, "TRACKING")
+    assert not lock.armed and lock.healthy == 1
+    lock.observe(2.0, "TRACKING")
+    assert lock.healthy == 1
+    lock.interrupt()
+    assert not lock.armed and lock.healthy == 0
+
+
+def test_reject_nonfinite_search_results():
+    from carto_guard.core import Audit, Guard
+
+    pose = np.zeros(3)
+    guard = Guard()
+    audit = Audit()
+    for _ in range(6):
+        guard.update(0.0)
+    for bad in [(pose, np.nan, 0.4), (pose, 0.9, np.inf), (pose + np.nan, 0.9, 0.3)]:
+        audit.check(1, pose, bad)
+        assert audit.status(1) == "VERIFYING"
+        assert not guard.verify(bad) and guard.count == 0

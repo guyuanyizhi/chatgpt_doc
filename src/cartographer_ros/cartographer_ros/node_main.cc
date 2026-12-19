@@ -23,6 +23,7 @@
 #include "cartographer/mapping/map_builder.h"
 #include "cartographer/transform/transform.h"
 #include "cartographer_ros/global_map_loader.h"
+#include "cartographer_ros/localization_startup.h"
 #include "cartographer_ros/msg_conversion.h"
 #include "cartographer_ros/node.h"
 #include "cartographer_ros/node_options.h"
@@ -125,6 +126,11 @@ void Run() {
   // 根据Lua配置文件中的内容, 为node_options, trajectory_options 赋值
   std::tie(node_options, trajectory_options) =
       LoadOptions(FLAGS_configuration_directory, FLAGS_configuration_basename);
+  ValidateLocalizationStartup(
+      trajectory_options.trajectory_builder_options.trajectory_builder_2d_options()
+          .use_global_localization(),
+      !FLAGS_global_map_pgm.empty(), node_options.pure_location_mode,
+      !FLAGS_load_state_filename.empty(), FLAGS_load_frozen_state);
 
   // 保存配置文件路径, 供纯定位模式下 /initialpose 重定位时重新加载配置
   node_options.configuration_directory = FLAGS_configuration_directory;

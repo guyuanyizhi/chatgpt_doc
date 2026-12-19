@@ -79,6 +79,14 @@ class RollingGrid:
             self.seen[y, x] = now
 
 
+def valid_result(result):
+    return (
+        result is not None
+        and np.isfinite(result[0]).all()
+        and np.isfinite(result[1:]).all()
+    )
+
+
 class Audit:
     """A high local score alone cannot establish a unique location."""
 
@@ -86,14 +94,19 @@ class Audit:
         self.until = -np.inf
         self.state = "VERIFYING"
 
+    def refresh_due(self, now):
+        # Refresh before expiry, leaving time for the single search worker.
+        return self.state != "TRACKING" or now >= self.until - 3.0
+
     def check(self, now, expected, result):
         self.until = now + 3.0
-        if result is None or result[1] < 0.60:
+        if not valid_result(result) or result[1] < 0.60:
             self.state = "VERIFYING"
         elif result[2] < 0.12 or not close(result[0], expected, 0.45, 0.24):
             self.state = "AMBIGUOUS"
         else:
             self.state = "TRACKING"
+            self.until = now + 15.0
 
     def status(self, now):
         return self.state if now <= self.until else "VERIFYING"
@@ -251,7 +264,7 @@ class Guard:
     def verify(self, result):
         if (
             self.bad < 6
-            or result is None
+            or not valid_result(result)
             or not (result[1] >= 0.68 and result[2] >= 0.12)
         ):
             self.cancel()
@@ -271,9 +284,17 @@ class RecoveryInterlock:
         self.armed = True
         self.last_valid = None
 
-    def observe(self, now, good):
+        self.healthy = 0
+
+    def interrupt(self):
+        self.healthy = 0
+
+    def observe(self, now, state):
+        if self.expired(now):
+            self.interrupt()
         self.last_valid = now
-        if good >= 10:
+        self.healthy = self.healthy + 1 if state == "TRACKING" else 0
+        if self.healthy >= 10:
             self.armed = True
 
     def expired(self, now):

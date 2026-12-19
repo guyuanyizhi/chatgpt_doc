@@ -27,6 +27,7 @@ from .core import (
     Audit,
     RollingGrid,
     combined_state,
+    valid_result,
 )
 
 
@@ -92,6 +93,9 @@ class Monitor(Node):
 
     def on_frontend(self, msg):
         self.frontend, self.frontend_time = msg.data, time.monotonic()
+        if msg.data != "TRACKING":
+            self.interlock.interrupt()
+            self.audit = Audit()
         if msg.data != "LOST":
             self.invalidate()
 
@@ -100,6 +104,7 @@ class Monitor(Node):
             self.invalidate()
             self.guard = Guard()
             self.audit = Audit()
+            self.interlock.interrupt()
             self.frontend_time = -1e9
             self.next_search = time.monotonic() + 10
             self.scans.clear()
@@ -212,6 +217,8 @@ class Monitor(Node):
     def publish_local(self, msg, origin, hits):
         grid = self.rolling
         grid.update(stamp(msg) * 1e-9, origin, hits)
+        if not self.local_grid.get_subscription_count():
+            return
         out = OccupancyGrid()
         out.header.frame_id = self.odom_frame
         out.header.stamp = msg.header.stamp
@@ -234,11 +241,11 @@ class Monitor(Node):
                     self.get_logger().error(str(error))
                     result = None
                 self.audit.check(now, self.audit_pose, result)
-        # One full-angle verification per tracking episode. During normal
-        # tracking the native alias check remains active, without FFT polling.
-        if self.audit.state == "TRACKING":
-            return "TRACKING"
-        if self.audit_job is None and now >= self.next_audit:
+        if (
+            self.audit_job is None
+            and now >= self.next_audit
+            and self.audit.refresh_due(now)
+        ):
             self.audit_owner = self.audit
             self.audit_start = now
             self.audit_pose = pose.copy()
@@ -247,12 +254,15 @@ class Monitor(Node):
         return self.audit.status(now)
 
     def report(self, state, **data):
+        if state != "TRACKING":
+            self.interlock.interrupt()
         self.status.publish(String(data=state))
         data.update(
             status=state,
             confirmations=self.guard.count,
             auto_reset=self.auto,
             armed=self.interlock.armed,
+            healthy_frames=self.interlock.healthy,
         )
         self.details.publish(String(data=json.dumps(data, allow_nan=False)))
 
@@ -292,7 +302,7 @@ class Monitor(Node):
             state = self.tracking_audit(now, points, current_pose, origin)
         else:
             self.audit = Audit()
-        self.interlock.observe(now, self.guard.good if state == "TRACKING" else 0)
+        self.interlock.observe(now, state)
         data = dict(
             score=score,
             stationary=self.stationary(now),
@@ -310,12 +320,16 @@ class Monitor(Node):
             except Exception as error:
                 self.get_logger().error(str(error))
                 result = None
-            if self.job_epoch != self.epoch or now - self.submitted > 4.0:
+            if (
+                self.job_epoch != self.epoch
+                or time.monotonic() - self.submitted > 4.0
+                or not valid_result(result)
+            ):
                 result = None
             if result is not None:
                 pose, quality, margin = result
                 data.update(candidate_score=quality, margin=margin)
-                if self.grid.score(points, pose, origin) < 0.65:
+                if not self.grid.score(points, pose, origin) >= 0.65:
                     result = None
             if result is not None and quality >= 0.68 and margin < 0.12:
                 self.guard.cancel()
@@ -335,10 +349,18 @@ class Monitor(Node):
                 self.candidate.publish(message)
                 # One subscription is this monitor itself. Require one other
                 # listener to avoid driving two localization nodes at once.
-                if self.interlock.allow(
-                    self.auto,
-                    self.stationary(time.monotonic()),
-                    self.reset.get_subscription_count() - 1,
+                # Recheck freshness after scoring. Never reset from a delayed scan.
+                if (
+                    self.fresh(stamp(msg))
+                    and combined_state(
+                        self.frontend, scan_state, time.monotonic() - self.frontend_time
+                    )
+                    == "LOST"
+                    and self.interlock.allow(
+                        self.auto,
+                        self.stationary(time.monotonic()),
+                        self.reset.get_subscription_count() - 1,
+                    )
                 ):
                     self.interlock.armed = False
                     self.reset.publish(message)
