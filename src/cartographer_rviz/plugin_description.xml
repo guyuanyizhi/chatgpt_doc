@@ -1,0 +1,40 @@
+<!--
+  Copyright 2016 The Cartographer Authors
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
+<!-- ROS 2 适配 (由 ROS 1 的 rviz_plugin_description.xml 改名而来):
+     - 文件名 plugin_description.xml 是 rviz2 约定的插件描述名
+     - base_class_type 由 rviz::Display 改为 rviz_common::Display
+     - library path 必须是**不带 lib/ 与 lib 前缀的裸库名**: pluginlib 会自己
+       拼出 <包前缀>/lib/librviz_<name>.so 去查找 (见 pluginlib/class_loader_imp.hpp
+       getAllLibraryPathsToTry)。写成 "lib/libcartographer_rviz" 会被拼成
+       .../lib/liblib/libcartographer_rviz.so 从而 dlopen 失败, rviz2 里
+       就看不到 Submaps 显示插件。ROS 1 的 "lib/..." 写法在 ROS 2 下不适用。
+     - class name 必须带**包名前缀** (cartographer_rviz/Submaps):
+       rviz2 的 .rviz 配置里按 "包名/类名" 引用 (与 rviz_default_plugins/Grid 等
+       一致), 声明成裸 "Submaps" 会导致 rviz2 报
+       "class cartographer_rviz/Submaps ... does not exist" 而插件不显示。
+       (实测: 声明裸名时 rviz2 的 Declared types 里出现的是 "Submaps",
+        与配置里的 "cartographer_rviz/Submaps" 对不上。) -->
+<library path="cartographer_rviz">
+  <class name="cartographer_rviz/Submaps"
+         type="cartographer_rviz::SubmapsDisplay"
+         base_class_type="rviz_common::Display">
+    <description>
+      Displays submaps as a unified map in RViz.
+      https://github.com/cartographer-project/cartographer_ros
+    </description>
+  </class>
+</library>

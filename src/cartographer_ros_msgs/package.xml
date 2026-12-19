@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>cartographer_ros_msgs</name>
+  <version>1.0.9003</version>
+  <description>
+    ROS 2 message and service definitions for cartographer_ros.
+
+    本包由 ROS 1 (catkin/message_generation) 适配到 ROS 2 (ament/rosidl)。
+    消息字段与 ROS 1 版**逐字段保持一致**，包括 AGV 定制新增的部分：
+      - SubmapEntry.is_frozen          (子图是否已冻结)
+      - MetricFamily / MetricLabel / Metric / HistogramBucket  (metrics 上报)
+      - TrajectoryStates               (轨迹状态枚举，relocalizer 依赖)
+    服务同样保留 ROS 1 版语义：
+      - StartTrajectory 使用 configuration_directory/basename + initial_pose
+        (而非上游 ROS 2 版的 TrajectoryOptions/SensorTopics 结构体)
+      - GetTrajectoryStates / ReadMetrics / TrajectoryQuery (上游 ROS 2 版缺失)
+  </description>
+  <maintainer email="google-cartographer@googlegroups.com">The Cartographer Authors</maintainer>
+  <license>Apache 2.0</license>
+
+  <url type="website">https://github.com/cartographer-project/cartographer_ros</url>
+  <author email="google-cartographer@googlegroups.com">The Cartographer Authors</author>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+
+  <depend>builtin_interfaces</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+
+  <exec_depend>rosidl_default_runtime</exec_depend>
+
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -1,0 +1,17 @@
+# colcon 构建产物（每次编译都会变，不入库）
+build/
+install/
+log/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp
+
+# 系统垃圾
+.DS_Store

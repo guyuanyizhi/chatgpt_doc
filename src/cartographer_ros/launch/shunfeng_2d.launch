@@ -1,0 +1,54 @@
+<launch>
+  <!--
+    Cartographer 2D SLAM 建图 - shunfeng.bag
+    数据包话题:
+      /scan      sensor_msgs/LaserScan   (~30Hz)  主激光 (实际只用这一个)
+      /scan_2    sensor_msgs/LaserScan   (~30Hz)  第二激光 (已停用, 见 lua)
+      /imu       sensor_msgs/Imu         (~200Hz)
+      /odom      nav_msgs/Odometry       (~150Hz) (绝对里程计, use_odometry=false)
+      /tf        tf2_msgs/TFMessage
+      /tf_static tf2_msgs/TFMessage
+
+    用法:
+      roslaunch cartographer_ros shunfeng_2d.launch              # 默认 rate=1.0
+      roslaunch cartographer_ros shunfeng_2d.launch rate:=5.0    # 加速建图
+      roslaunch cartographer_ros shunfeng_2d.launch use_rviz:=false  # 无头环境
+
+    推荐: 直接使用 scripts/run_mapping.sh (自动处理参数/清理/日志)
+    保存地图: scripts/save_map.sh
+  -->
+  <param name="/use_sim_time" value="true" />
+
+  <!-- bag 路径与播放倍速 -->
+  <arg name="bag_filename" default="/home/senad/shunfeng.bag" />
+  <arg name="configuration_basename" default="shunfeng_2d.lua" />
+  <arg name="rate" default="1.0" />
+  <!-- rviz 可视化开关 (无头环境设 false) -->
+  <arg name="use_rviz" default="true" />
+
+  <!-- Cartographer 节点 (建图配置: num_laser_scans=1 -> 只订阅 scan_1) -->
+  <node name="cartographer_node" pkg="cartographer_ros"
+      type="cartographer_node" args="
+          -configuration_directory $(find cartographer_ros)/configuration_files
+          -configuration_basename $(arg configuration_basename)"
+      output="log">
+    <!-- 单激光 remap: cartographer 订阅 scan_1, 重映射到 bag 的 /scan -->
+    <remap from="scan_1" to="scan" />
+    <remap from="scan_2" to="scan_2" />
+    <remap from="imu" to="imu" />
+    <remap from="odom" to="odom" />
+  </node>
+
+  <!-- 占用栅格地图发布 (可选, 用于 rviz 显示) -->
+  <node name="cartographer_occupancy_grid_node" pkg="cartographer_ros"
+      type="cartographer_occupancy_grid_node" args="-resolution 0.05" />
+
+  <!-- RViz 可视化 (use_rviz:=false 时不启动) -->
+  <node name="rviz" pkg="rviz" type="rviz"
+      args="-d $(find cartographer_ros)/configuration_files/demo_2d.rviz"
+      if="$(arg use_rviz)" />
+
+  <!-- 播放 bag (以 clock 参数提供 /use_sim_time 时钟) -->
+  <node name="playbag" pkg="rosbag" type="play"
+      args="--clock $(arg bag_filename) --rate $(arg rate) --delay 1.0" />
+</launch>

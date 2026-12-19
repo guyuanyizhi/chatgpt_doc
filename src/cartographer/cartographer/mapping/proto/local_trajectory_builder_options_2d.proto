@@ -1,0 +1,119 @@
+// Copyright 2016 The Cartographer Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package cartographer.mapping.proto;
+
+import "cartographer/mapping/proto/motion_filter_options.proto";
+import "cartographer/mapping/proto/pose_extrapolator_options.proto";
+import "cartographer/sensor/proto/adaptive_voxel_filter_options.proto";
+import "cartographer/mapping/proto/scan_matching/ceres_scan_matcher_options_2d.proto";
+import "cartographer/mapping/proto/scan_matching/real_time_correlative_scan_matcher_options.proto";
+import "cartographer/mapping/proto/submaps_options_2d.proto";
+
+// NEXT ID: 56
+message LocalTrajectoryBuilderOptions2D {
+  // Rangefinder points outside these ranges will be dropped.
+  float min_range = 14;
+  float max_range = 15;
+  float min_z = 1;
+  float max_z = 2;
+
+  // Points beyond 'max_range' will be inserted with this length as empty space.
+  float missing_data_ray_length = 16;
+
+  // Number of range data to accumulate into one unwarped, combined range data
+  // to use for scan matching.
+  int32 num_accumulated_range_data = 19;
+
+  // Voxel filter that gets applied to the range data immediately after
+  // cropping.
+  float voxel_filter_size = 3;
+
+  // Voxel filter used to compute a sparser point cloud for matching.
+  sensor.proto.AdaptiveVoxelFilterOptions adaptive_voxel_filter_options = 6;
+
+  // Voxel filter used to compute a sparser point cloud for finding loop
+  // closures.
+  sensor.proto.AdaptiveVoxelFilterOptions
+      loop_closure_adaptive_voxel_filter_options = 20;
+
+  // Whether to solve the online scan matching first using the correlative scan
+  // matcher to generate a good starting point for Ceres.
+  bool use_online_correlative_scan_matching = 5;
+  cartographer.mapping.scan_matching.proto.RealTimeCorrelativeScanMatcherOptions
+      real_time_correlative_scan_matcher_options = 7;
+  cartographer.mapping.scan_matching.proto.CeresScanMatcherOptions2D
+      ceres_scan_matcher_options = 8;
+  MotionFilterOptions motion_filter_options = 13;
+
+  // Time constant in seconds for the orientation moving average based on
+  // observed gravity via the IMU. It should be chosen so that the error
+  // 1. from acceleration measurements not due to gravity (which gets worse when
+  // the constant is reduced) and
+  // 2. from integration of angular velocities (which gets worse when the
+  // constant is increased) is balanced.
+  // TODO(schwoere,wohe): Remove this constant. This is only used for ROS and
+  // was replaced by pose_extrapolator_options.
+  double imu_gravity_time_constant = 17;
+  mapping.proto.PoseExtrapolatorOptions pose_extrapolator_options = 21;
+
+  SubmapsOptions2D submaps_options = 11;
+
+  // True if IMU data should be expected and used.
+  bool use_imu_data = 12;
+
+  // ==================== 新增功能开关 (默认关闭) ====================
+
+  // 全局定位开关: 开启后有全局栅格地图 (由外部 PGM 转换加载) 时,
+  // 每帧点云在全局地图上小窗搜索并结构化打分. 达到阈值的单帧结果只进入
+  // 稳定候选, 连续多个搜索帧一致后才锁定; 未锁定时退回局部 submap 匹配.
+  bool use_global_localization = 50;
+
+  // 全局定位分数阈值: 全局匹配得分 >= 该值才有资格进入稳定候选.
+  // 分数低说明当前位置不确定, 继续使用局部定位.
+  double global_max_score = 51;
+
+  // 动态障碍物剔除开关: 开启后每帧点云与全局地图比对,
+  // 占用概率低于阈值 (不在静态地图上) 的点判为动态物体并剔除,
+  // 避免行人/车辆等动态点把匹配带偏 (需 use_global_localization=true)
+  bool use_dynamic_object_removal = 52;
+
+  // 动态障碍物剔除阈值: 点在全局地图上的占用概率低于该值判为动态
+  float dynamic_object_removal_threshold = 53;
+
+  // 长走廊退化处理开关: 开启后通过扫描匹配的约束矩阵 (雅可比) 判断
+  // 是否处于退化环境 (长走廊), 退化时调整匹配策略
+  bool use_long_corridor_handling = 54;
+
+  // 长走廊判定条件数阈值: 约束矩阵最大/最小特征值之比超过该值
+  // 判定为退化 (长走廊) 环境
+  double long_corridor_condition_number_threshold = 55;
+
+  // 局部匹配打分开关: 开启后 Ceres 局部匹配结果用 OneShotMatch 在局部
+  // submap 上打分, 分数 >= local_score_threshold 采用局部匹配位姿,
+  // 否则保留位姿外推 (pose_prediction), 防止匹配漂移被当成真实位移
+  // (流程: 全局低分 -> 局部匹配打分, 分高走局部, 分低保留位推)
+  bool use_local_match_scoring = 56;
+
+  // 局部匹配分数阈值: 局部匹配得分 >= 该值才采用 Ceres 匹配位姿
+  double local_score_threshold = 57;
+
+  // 匹配诊断打印开关: 控制逐帧匹配来源打印 (SRC=GLOBAL/LOCAL/
+  // EXTRAPOLATION) 与周期性匹配打分打印 (Local match score /
+  // Global consistency check). 关闭后定位功能不变, 仅日志安静,
+  // 适合长时间运行/部署; 默认开.
+  bool log_match_source = 58;
+}

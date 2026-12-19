@@ -1,0 +1,1054 @@
+/*
+ * Copyright 2016 The Cartographer Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cartographer/mapping/internal/2d/local_trajectory_builder_2d.h"
+
+#include <limits>
+#include <memory>
+
+#include "absl/memory/memory.h"
+#include "cartographer/common/math.h"
+#include "cartographer/mapping/2d/probability_grid.h"
+#include "cartographer/metrics/family_factory.h"
+#include "cartographer/sensor/range_data.h"
+
+namespace cartographer {
+namespace mapping {
+
+static auto* kLocalSlamLatencyMetric = metrics::Gauge::Null();
+static auto* kLocalSlamRealTimeRatio = metrics::Gauge::Null();
+static auto* kLocalSlamCpuRealTimeRatio = metrics::Gauge::Null();
+static auto* kRealTimeCorrelativeScanMatcherScoreMetric =
+    metrics::Histogram::Null();
+static auto* kCeresScanMatcherCostMetric = metrics::Histogram::Null();
+static auto* kScanMatcherResidualDistanceMetric = metrics::Histogram::Null();
+static auto* kScanMatcherResidualAngleMetric = metrics::Histogram::Null();
+
+/**
+ * @brief 构造函数
+ * 
+ * @param[in] options 
+ * @param[in] expected_range_sensor_ids 所有range类型的话题
+ */
+LocalTrajectoryBuilder2D::LocalTrajectoryBuilder2D(
+    const proto::LocalTrajectoryBuilderOptions2D& options,
+    const std::vector<std::string>& expected_range_sensor_ids)
+    : options_(options),
+      active_submaps_(options.submaps_options()),
+      motion_filter_(options_.motion_filter_options()),
+      real_time_correlative_scan_matcher_(
+          options_.real_time_correlative_scan_matcher_options()),
+      ceres_scan_matcher_(options_.ceres_scan_matcher_options()),
+      global_max_score_(options_.global_max_score()),
+      range_data_collator_(expected_range_sensor_ids) {}
+
+LocalTrajectoryBuilder2D::~LocalTrajectoryBuilder2D() {}
+
+/**
+ * @brief 先进行点云的旋转与z方向的滤波, 然后再进行体素滤波减少数据量
+ * 
+ * @param[in] transform_to_gravity_aligned_frame 将点云变换到原点处, 且姿态为0的坐标变换
+ * @param[in] range_data 传入的点云
+ * @return sensor::RangeData 处理后的点云 拷贝
+ */
+sensor::RangeData
+LocalTrajectoryBuilder2D::TransformToGravityAlignedFrameAndFilter(
+    const transform::Rigid3f& transform_to_gravity_aligned_frame,
+    const sensor::RangeData& range_data) const {
+  // Step: 5 将原点位于机器人当前位姿处的点云 转成 原点位于local坐标系原点处的点云, 再进行z轴上的过滤
+  const sensor::RangeData cropped =
+      sensor::CropRangeData(sensor::TransformRangeData(
+                                range_data, transform_to_gravity_aligned_frame),
+                            options_.min_z(), options_.max_z()); // param: min_z max_z
+  // Step: 6 对点云进行体素滤波
+  return sensor::RangeData{
+      cropped.origin,
+      sensor::VoxelFilter(cropped.returns, options_.voxel_filter_size()), // param: voxel_filter_size
+      sensor::VoxelFilter(cropped.misses, options_.voxel_filter_size())};
+}
+
+/**
+ * @brief 进行扫描匹配
+ *
+ * @param[in] time 点云的时间
+ * @param[in] pose_prediction 先验位姿
+ * @param[in] locale_in_global local frame 到 global frame 的变换
+ * @param[in] filtered_gravity_aligned_point_cloud 匹配用的点云
+ * @return std::unique_ptr<transform::Rigid2d> 匹配后的二维位姿
+ */
+std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
+    const common::Time time, const transform::Rigid2d& pose_prediction,
+    const transform::Rigid3d& locale_in_global,
+    const sensor::PointCloud& filtered_gravity_aligned_point_cloud) {
+  if (active_submaps_.submaps().empty()) {
+    // 第一条有效点云用预测位姿建立首个 submap, 这不是"匹配失败".
+    last_pose_source_ = PoseSource::kLocal;
+    last_accepted_pose_ = pose_prediction;
+    has_accepted_pose_ = true;
+    return absl::make_unique<transform::Rigid2d>(pose_prediction);
+  }
+
+  // ==================== 局部子图匹配流程 (官方原有逻辑) ====================
+  // 使用active_submaps_的第一个子图进行匹配
+  // (提前取出: 动态剔除需要局部地图做双判断)
+  std::shared_ptr<const Submap2D> matching_submap =
+      active_submaps_.submaps().front();
+
+  // ==================== 动态障碍物剔除 (开关控制) ====================
+  // 开启 use_dynamic_object_removal 且有全局地图时, 剔除点云中不在静态
+  // 地图上的点 (行人/车辆等动态物体), 避免动态点把匹配带偏.
+  // 剔除后的点云用于全局匹配与局部匹配.
+  // 双判断 (局部+全局都空闲才剔除) 防止位姿偏差时误删正常点
+  const sensor::PointCloud match_point_cloud =
+      (options_.use_dynamic_object_removal() && global_map_ != nullptr)
+          ? RemoveDynamicPoints(filtered_gravity_aligned_point_cloud,
+                                locale_in_global, pose_prediction,
+                                matching_submap->grid())
+          : filtered_gravity_aligned_point_cloud;
+
+  // ==================== 全局定位 (开关控制) ====================
+  // 开启 use_global_localization 且有全局栅格地图时, 先尝试全局匹配打分:
+  // 达到 global_max_score_ 的帧进入连续稳定候选流程, 确认后才采用全局位姿;
+  // 未确认或验证失败时退回局部 submap 匹配.
+  // 全局候选只用于全局定位本身, 绝不作为局部匹配初值. 否则全局地图上的
+  // 错误收敛会污染局部 submap 匹配, 形成全局/局部互相带偏的闭环.
+  if (options_.use_global_localization() && global_map_ != nullptr) {
+    std::unique_ptr<transform::Rigid2d> global_pose = TryGlobalMatch(
+        pose_prediction, locale_in_global, match_point_cloud);
+    if (global_pose != nullptr) {
+      // 每帧来源打印: 全局定位 (带全局打分; log_match_source 开关控制)
+      last_pose_source_ = PoseSource::kGlobal;
+      last_accepted_pose_ = *global_pose;
+      has_accepted_pose_ = true;
+      if (options_.log_match_source()) {
+        LOG(INFO) << "SRC=GLOBAL pose=" << *global_pose
+                  << " (global_score " << global_match_score_ << " >= "
+                  << options_.global_max_score() << ")";
+      }
+      return global_pose;
+    }
+  }
+
+  // ==================== 局部子图匹配流程 (官方原有逻辑) ====================
+  // 局部 RTCSM 和 Ceres 始终从当前运动预测起步. 全局候选与局部 submap
+  // 坐标系没有直接可比性, 不能拿来初始化局部匹配.
+  transform::Rigid2d initial_ceres_pose = pose_prediction;
+  // 根据参数决定是否使用 correlative scan matching 对先验位姿进行校准
+  if (options_.use_online_correlative_scan_matching()) {
+    const double score = real_time_correlative_scan_matcher_.Match(
+        pose_prediction, match_point_cloud, *matching_submap->grid(),
+        &initial_ceres_pose);
+    kRealTimeCorrelativeScanMatcherScoreMetric->Observe(score);
+  }
+
+  auto pose_observation = absl::make_unique<transform::Rigid2d>();
+  ceres::Solver::Summary summary;
+
+  // 退化 (长走廊) 判断: 开关开启时计算平移 2×2 块的退化信息
+  scan_matching::CeresScanMatcher2D::DegeneracyInfo degeneracy;
+  // 使用ceres进行扫描匹配
+  ceres_scan_matcher_.Match(
+      pose_prediction.translation(), initial_ceres_pose, match_point_cloud,
+      *matching_submap->grid(), pose_observation.get(), &summary,
+      options_.use_long_corridor_handling() ? &degeneracy : nullptr);
+
+  // ==================== 长走廊退化处理 (方案2) ====================
+  // 条件数大 (约束矩阵病态) -> 处于长走廊/空旷等退化环境, 沿某个方向的
+  // 约束很弱, 单纯依赖激光匹配会在该方向漂移. 策略:
+  //   1. 记录退化状态 (供上层决策)
+  //   2. 退化时减少对匹配结果的信任 (位置由运动模型外推主导),
+  //      避免漂移被当作真实位移
+  is_long_corridor_ = false;
+  if (options_.use_long_corridor_handling() && degeneracy.valid) {
+    const double threshold = options_.long_corridor_condition_number_threshold();
+    // 无论是否退化都记录，便于标定阈值（之前只判不报，无法标定）
+    LOG_EVERY_N(INFO, 50) << "degeneracy: translation_cond="
+                          << degeneracy.translation_condition
+                          << " lambda_min=" << degeneracy.lambda_min
+                          << " angular_info=" << degeneracy.angular_information;
+
+    if (degeneracy.translation_condition > threshold) {
+      is_long_corridor_ = true;
+
+      // ================= 真正起作用的退化处理 =================
+      // 之前这里只把 is_long_corridor_ 置位并打日志，**没有任何消费者**，
+      // 位姿估计完全不受影响。现在做定向融合：
+      //   沿退化方向（约束最弱的方向）不信匹配结果，保留运动模型外推；
+      //   垂直于退化方向的分量仍然采用匹配结果。
+      // 即：只在"看得见"的方向上相信激光。
+      const Eigen::Vector2d v = degeneracy.degenerate_direction;
+      const Eigen::Vector2d delta =
+          pose_observation->translation() - pose_prediction.translation();
+      const double along = delta.dot(v);
+
+      // ===== 兜底 A: 抑制量上限 =====
+      // 单帧抑制超过 0.5 m 更像"匹配飞了"而不是"退化"。
+      // 无差别压掉会掩盖真问题，交给上层（打分门控/重定位）处理。
+      constexpr double kMaxSuppressPerFrame = 0.5;
+      if (std::abs(along) <= kMaxSuppressPerFrame) {
+        const Eigen::Vector2d corrected =
+            pose_prediction.translation() + (delta - along * v);
+        *pose_observation =
+            transform::Rigid2d(corrected, pose_observation->rotation().angle());
+      } else {
+        LOG_EVERY_N(WARNING, 20)
+            << "degenerate suppression skipped: |along|=" << std::abs(along)
+            << " m > " << kMaxSuppressPerFrame
+            << " m (likely a bad match, not degeneracy)";
+      }
+
+      // ===== 兜底 B: 连续退化告警 =====
+      // 压掉匹配本质是把该方向退化成纯预测。不能无限期持续：
+      // 连续 300 帧（约 10 s）说明可能不是走廊，而是开阔地/白墙/定位丢失。
+      ++consecutive_degenerate_frames_;
+      if (consecutive_degenerate_frames_ == 300) {
+        LOG(ERROR) << "连续退化 300 帧（约 10 s）：位姿在该方向已退化为纯外推，"
+                      "建议降速/停车并触发重定位";
+      }
+
+      LOG_EVERY_N(INFO, 20)
+          << "Degenerate environment: translation_cond="
+          << degeneracy.translation_condition << " (threshold " << threshold
+          << "), suppressed " << std::abs(along)
+          << " m of match along degenerate direction " << v.transpose();
+    } else {
+      // 回到端房间或有足够特征的区域后，重新允许连续退化计数从零开始。
+      consecutive_degenerate_frames_ = 0;
+    }
+  } else {
+    consecutive_degenerate_frames_ = 0;
+  }
+  // 一些度量
+  if (pose_observation) {
+    kCeresScanMatcherCostMetric->Observe(summary.final_cost);
+    const double residual_distance =
+        (pose_observation->translation() - pose_prediction.translation())
+            .norm();
+    kScanMatcherResidualDistanceMetric->Observe(residual_distance);
+    const double residual_angle =
+        std::abs(pose_observation->rotation().angle() -
+                 pose_prediction.rotation().angle());
+    kScanMatcherResidualAngleMetric->Observe(residual_angle);
+  }
+
+  // ==================== 局部匹配打分判定 ====================
+  // 流程最后一步: "局部匹配, 打分分高就走局部匹配, 分低就保留位姿
+  // 外推的". Ceres 匹配后, 用 OneShotMatch 在局部 submap 上打分,
+  // 分数 >= 局部阈值 (local_score_threshold_) 采用局部匹配位姿,
+  // 否则返回位推 (pose_prediction), 防止匹配漂移被当成真实位移.
+  //
+  // 新轨迹 submap 刚建, 与全局地图无约束, 会在 local 系漂移, 局部匹配
+  // 跟着 submap 每帧错位 (实测重定位后 SRC=LOCAL 位姿每帧 +0.76m 飞).
+  // 所以局部位姿还要转到 global 系在全局地图上做一致性打分,
+  // 分数低说明局部匹配飞走了 (与固定基准不符) -> 拒绝, 保留位推.
+  if (options_.use_local_match_scoring()) {
+    const auto local_match =
+        real_time_correlative_scan_matcher_.OneShotMatchScore(
+            *pose_observation, match_point_cloud, *matching_submap->grid());
+    const double local_score = local_match.score;
+    if (options_.log_match_source()) {
+      LOG_EVERY_N(INFO, 50)
+          << "Local match score: " << local_score << " (threshold "
+          << options_.local_score_threshold() << "), ceres-pred="
+          << (pose_observation->translation() - pose_prediction.translation())
+                 .norm()
+          << "m";
+    }
+    if (!local_match.valid ||
+        local_score < options_.local_score_threshold()) {
+      // 局部打分低 -> 保留位推 (位姿外推结果), 不采用可能漂移的匹配位姿
+      // 参照 ODOM_ESTIMATE: 直接返回位推 (pose_prediction).
+      // 位推由 extrapolator 无条件 AddPose 持续更新,
+      // 配合全局搜索中心锚定 last_accepted_pose_ + Ceres 从位推起步
+      // 在全局地图收敛, 位推即使与全局有偏差也会被拉回.
+      last_pose_source_ = PoseSource::kExtrapolation;
+      const transform::Rigid2d fallback_pose = pose_prediction;
+      if (options_.log_match_source()) {
+        LOG(INFO) << "SRC=EXTRAPOLATION pose=" << fallback_pose
+                  << " (local_score " << local_score << " < "
+                  << options_.local_score_threshold() << ", global_score "
+                  << global_match_score_ << ")";
+      }
+      return absl::make_unique<transform::Rigid2d>(fallback_pose);
+    }
+    // ===== 全局一致性检查: 局部位姿转 global 系, 在全局地图打分 =====
+    // 新轨迹 submap 会在 local 系漂, 局部匹配跟着漂 (每帧 +0.7m 实测),
+    // 但漂走的位姿在固定全局地图上分数必然低 -> 拒绝, 防漂移.
+    // 手动重定位尚未稳定锁定时, 点选位置只是搜索中心, 不能用它否决
+    // 由局部 submap 得到的位姿. 锁定后或普通运行阶段才做一致性检查.
+    if (global_map_ != nullptr &&
+        (is_global_match_ || !relocation_active_)) {
+      const transform::Rigid2d global_check_pose = transform::Project2D(
+          locale_in_global * transform::Embed3D(*pose_observation));
+      const auto global_check =
+          real_time_correlative_scan_matcher_.OneShotMatchScore(
+              global_check_pose, match_point_cloud, *global_map_);
+      const double global_check_score = global_check.score;
+      if (options_.log_match_source()) {
+        LOG_EVERY_N(INFO, 50)
+            << "Global consistency check: " << global_check_score
+            << " (threshold " << options_.global_max_score() << ")";
+      }
+      if (!global_check.valid ||
+          global_check_score < options_.global_max_score()) {
+        // 局部位姿在全局地图上分低 -> submap 已漂/局部匹配飞走, 拒绝
+        // 同样返回位推 (参照 ODOM_ESTIMATE)
+        last_pose_source_ = PoseSource::kExtrapolation;
+        const transform::Rigid2d fallback_pose = pose_prediction;
+        if (options_.log_match_source()) {
+          LOG(INFO) << "SRC=EXTRAPOLATION pose=" << fallback_pose
+                    << " (global consistency " << global_check_score << " < "
+                    << options_.global_max_score() << ", global_score "
+                    << global_match_score_ << ")";
+        }
+        return absl::make_unique<transform::Rigid2d>(fallback_pose);
+      }
+    }
+  }
+  // 返回ceres计算后的位姿
+  // 每帧来源打印: 局部匹配 (带全局打分: 局部匹配是在全局低分后进行的)
+  last_pose_source_ = PoseSource::kLocal;
+  last_accepted_pose_ = *pose_observation;
+  has_accepted_pose_ = true;
+  if (options_.log_match_source()) {
+    LOG(INFO) << "SRC=LOCAL pose=" << *pose_observation
+              << " (global_score " << global_match_score_ << ")";
+  }
+  return pose_observation;
+}
+
+// 动态障碍物剔除: 点云转到 global 系, 与全局地图比对。只有局部地图和
+// 全局地图都明确为已知空闲时才判为动态；unknown/outside 不能作为动态
+// 障碍物证据。占用邻域容差用于吸收单格量化误差。
+sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
+    const sensor::PointCloud& filtered_gravity_aligned_point_cloud,
+    const transform::Rigid3d& locale_in_global,
+    const transform::Rigid2d& pose_prediction,
+    const Grid2D* local_grid) const {
+  CHECK(global_map_ != nullptr);
+
+  // 1. 把 local 系预测位姿转到 global 系, 将点云变换到 global 系
+  const transform::Rigid3d global_pose = locale_in_global * transform::Embed3D(pose_prediction);
+  const transform::Rigid3f local_pose =
+      transform::Embed3D(pose_prediction).cast<float>();
+  const sensor::PointCloud point_cloud_in_global =
+      sensor::TransformPointCloud(filtered_gravity_aligned_point_cloud,
+                                  global_pose.cast<float>());
+
+  // 2. 占用概率阈值: 低于该值视为不在静态地图上 (动态障碍物).
+  //    全局阈值由 lua 参数 dynamic_object_removal_threshold 控制;
+  //    局部阈值固定 0.6 (局部地图是当前实时构建的, 位姿准)
+  const float kGlobalOccupiedThreshold =
+      options_.dynamic_object_removal_threshold();
+  const float kLocalOccupiedThreshold = 0.6f;
+  const auto& limits = global_map_->limits();
+  // 局部地图判占用用 correspondence cost (0=占用, 1=空闲):
+  // 占用概率 >= 0.6 等价于 correspondence cost <= 0.4
+  const bool use_local_check =
+      local_grid != nullptr &&
+      local_grid->limits().cell_limits().num_x_cells > 0 &&
+      local_grid->limits().cell_limits().num_y_cells > 0;
+
+  const auto has_occupied_neighbour =
+      [](const Grid2D& grid, const Eigen::Array2i& center,
+         const float occupied_threshold) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          for (int dy = -1; dy <= 1; ++dy) {
+            const Eigen::Array2i neighbour(center.x() + dx, center.y() + dy);
+            if (grid.limits().Contains(neighbour) && grid.IsKnown(neighbour) &&
+                1.f - grid.GetCorrespondenceCost(neighbour) >=
+                    occupied_threshold) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+  // 3. 逐点判断: 局部地图与全局地图都明确空闲 -> 动态, 剔除。
+  //    任一侧 unknown/outside 或邻域有占用格时保留。
+  sensor::PointCloud filtered_point_cloud;
+  int num_dynamic_points = 0;
+  for (size_t i = 0; i < point_cloud_in_global.size(); ++i) {
+    const Eigen::Vector2f point_xy = point_cloud_in_global[i].position.head<2>();
+    const Eigen::Array2i cell_index = limits.GetCellIndex(point_xy);
+    if (!limits.Contains(cell_index) || !global_map_->IsKnown(cell_index)) {
+      filtered_point_cloud.push_back(filtered_gravity_aligned_point_cloud[i]);
+      continue;
+    }
+    const float global_occupancy = global_map_->GetProbability(cell_index);
+    if (global_occupancy < kGlobalOccupiedThreshold &&
+        !has_occupied_neighbour(*global_map_, cell_index,
+                                kGlobalOccupiedThreshold)) {
+      if (use_local_check) {
+        // 局部地图双判断: 局部也空闲才判动态 (双空闲 = 动态障碍物)
+        // 点云仍是 tracking frame 坐标，必须先用预测位姿变换到 local 系，
+        // 不能直接用原始坐标查询 submap。
+        const Eigen::Vector2f point_xy_local =
+            (local_pose * filtered_gravity_aligned_point_cloud[i].position)
+                .head<2>();
+        const Eigen::Array2i local_cell_index =
+            local_grid->limits().GetCellIndex(point_xy_local);
+        if (!local_grid->limits().Contains(local_cell_index) ||
+            !local_grid->IsKnown(local_cell_index)) {
+          filtered_point_cloud.push_back(
+              filtered_gravity_aligned_point_cloud[i]);
+          continue;
+        }
+        const float local_cost = local_grid->GetCorrespondenceCost(local_cell_index);
+        const float local_occupancy = 1.0f - local_cost;
+        if (local_occupancy < kLocalOccupiedThreshold &&
+            !has_occupied_neighbour(*local_grid, local_cell_index,
+                                    kLocalOccupiedThreshold)) {
+          ++num_dynamic_points;
+          continue;
+        }
+      } else {
+        // 无局部图时退回单判断 (仅全局空闲判动态)
+        ++num_dynamic_points;
+        continue;
+      }
+    }
+    filtered_point_cloud.push_back(filtered_gravity_aligned_point_cloud[i]);
+  }
+
+  // 4. 兜底: 若剔除过多 (动态点占一半以上), 说明位姿估计可能不对
+  //    (点云整体没对到地图上), 此时保留原有点云, 避免匹配失去参考
+  if (filtered_point_cloud.size() <
+      filtered_gravity_aligned_point_cloud.size() / 2) {
+    LOG_EVERY_N(WARNING, 100)
+        << "Dynamic point removal too aggressive (" << num_dynamic_points
+        << "/" << filtered_gravity_aligned_point_cloud.size()
+        << " removed), keep original point cloud";
+    return filtered_gravity_aligned_point_cloud;
+  }
+  return filtered_point_cloud;
+}
+
+// 全局定位匹配
+// 流程: RTCSM 暴力搜索 -> Ceres 精匹配 -> 结构化 MatchScore 打分.
+// 单帧有效结果只建立候选; 连续 kGlobalLockStableFrames 个搜索帧在全球系
+// 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
+void LocalTrajectoryBuilder2D::RegisterGlobalMatchFailure() {
+  stable_global_candidate_.reset();
+  stable_global_candidate_frames_ = 0;
+  ++global_search_fail_streak_;
+  if (is_global_match_ &&
+      global_search_fail_streak_ >= kGlobalSearchFailuresToUnlock) {
+    is_global_match_ = false;
+    global_search_fail_streak_ = 0;
+    LOG(WARNING) << "Global localization unlocked after "
+                 << kGlobalSearchFailuresToUnlock
+                 << " consecutive validation failures";
+  }
+}
+
+std::unique_ptr<transform::Rigid2d>
+LocalTrajectoryBuilder2D::TryGlobalMatch(
+    const transform::Rigid2d& pose_prediction,
+    const transform::Rigid3d& locale_in_global,
+    const sensor::PointCloud& filtered_gravity_aligned_point_cloud) {
+  const transform::Rigid2d global_pose_from_prediction = transform::Project2D(
+      locale_in_global * transform::Embed3D(pose_prediction));
+  const transform::Rigid2d global_pose_from_accepted = transform::Project2D(
+      locale_in_global * transform::Embed3D(last_accepted_pose_));
+
+  // 手动重定位时固定使用用户点选位置作为 0.35 m 搜索窗中心; 普通运行时
+  // 跟随运动预测. 预测相对上一次可信位姿突然跳变超过 1 m 时回退, 防止一次
+  // 异常 odom 外推把后续搜索中心永久带飞.
+  constexpr double kMaxSearchCenterPredictionDeviation = 1.0;
+  transform::Rigid2d global_pose_prediction = global_pose_from_prediction;
+  if (relocation_active_) {
+    global_pose_prediction = transform::Project2D(relocation_global_target_);
+  } else if (has_accepted_pose_ &&
+             (pose_prediction.translation() - last_accepted_pose_.translation())
+                     .norm() > kMaxSearchCenterPredictionDeviation) {
+    global_pose_prediction = global_pose_from_accepted;
+  }
+
+  // 重定位期间前 kRelocationBurstFrames 次搜索失败之前每帧搜索, 之后每
+  // 5 帧搜索一次; 已锁定时每 3 帧确认一次, 中间帧完全由局部匹配维持.
+  constexpr int kCorridorSearchIntervalFrames = 3;
+  constexpr int kLockedSearchIntervalFrames = 3;
+  bool should_search = false;
+  if (active_set_pose_ > 0 || relocation_active_) {
+    if (global_search_fail_streak_ < kRelocationBurstFrames ||
+        global_search_frame_counter_ % 5 == 0) {
+      should_search = true;
+    }
+  } else if (is_global_match_) {
+    should_search =
+        global_search_frame_counter_ % kLockedSearchIntervalFrames == 0;
+  } else if (is_long_corridor_) {
+    should_search =
+        global_search_frame_counter_ % kCorridorSearchIntervalFrames == 0;
+  } else {
+    should_search =
+        global_search_frame_counter_ % kGlobalSearchIntervalFrames == 0;
+  }
+  ++global_search_frame_counter_;
+
+  if (!should_search) {
+    return nullptr;
+  }
+
+  // 降采样只用于 RTCSM 穷举; Ceres 和最终结构化评分使用完整点云.
+  std::vector<sensor::RangefinderPoint> search_points;
+  search_points.reserve(
+      (filtered_gravity_aligned_point_cloud.size() + 1) / 2);
+  for (size_t i = 0; i < filtered_gravity_aligned_point_cloud.size(); i += 2) {
+    search_points.push_back(filtered_gravity_aligned_point_cloud[i]);
+  }
+  const sensor::PointCloud search_point_cloud(std::move(search_points));
+
+  using SearchWindowMode =
+      scan_matching::RealTimeCorrelativeScanMatcher2D::SearchWindowMode;
+  // 所有全局搜索模式都保证不超过用户要求的 0.35 m / 0.52 rad.
+  const SearchWindowMode search_window_mode =
+      SearchWindowMode::kManualRelocation;
+
+  transform::Rigid2d rtcsm_global_pose = global_pose_prediction;
+  const double rtcsm_score = real_time_correlative_scan_matcher_.Match(
+      global_pose_prediction, search_point_cloud, *global_map_,
+      &rtcsm_global_pose, search_window_mode);
+
+  // RTCSM 原始平均概率分数和结构化全球评分语义不同, 不能混合比较.
+  // 这里只为 Ceres 选择初值, 阈值单独定义.
+  constexpr double kMinRtcsmScoreForGlobalCeresInit = 0.55;
+  const transform::Rigid2d& ceres_init_pose =
+      rtcsm_score >= kMinRtcsmScoreForGlobalCeresInit
+          ? rtcsm_global_pose
+          : global_pose_prediction;
+
+  auto global_pose_observation =
+      absl::make_unique<transform::Rigid2d>(ceres_init_pose);
+  ceres::Solver::Summary summary;
+  ceres_scan_matcher_.Match(
+      ceres_init_pose.translation(), ceres_init_pose,
+      filtered_gravity_aligned_point_cloud, *global_map_,
+      global_pose_observation.get(), &summary);
+
+  const scan_matching::MatchScore global_match =
+      real_time_correlative_scan_matcher_.OneShotMatchScore(
+          *global_pose_observation, filtered_gravity_aligned_point_cloud,
+          *global_map_);
+  global_match_score_ = global_match.score;
+  LOG_EVERY_N(INFO, 50)
+      << "Global match score: " << global_match.score
+      << " (threshold " << global_max_score_ << ", valid "
+      << global_match.valid << ", occupied " << global_match.occupied_ratio
+      << ", free " << global_match.free_ratio << ", known "
+      << global_match.known_ratio << ", unknown/outside "
+      << global_match.unknown_or_outside_ratio << "), rtcsm_score "
+      << rtcsm_score << ", relocation " << relocation_active_
+      << ", locked " << is_global_match_;
+
+  if (!global_match.valid || global_match.score < global_max_score_) {
+    RegisterGlobalMatchFailure();
+    return nullptr;
+  }
+
+  const transform::Rigid2d local_pose = transform::Project2D(
+      locale_in_global.inverse() *
+      transform::Embed3D(*global_pose_observation));
+  const double match_jump =
+      (local_pose.translation() - pose_prediction.translation()).norm();
+  if (!relocation_active_ &&
+      match_jump > kMaxSearchCenterPredictionDeviation) {
+    LOG(WARNING) << "Global match rejected (jump " << match_jump
+                 << " m > " << kMaxSearchCenterPredictionDeviation
+                 << " m from prediction), score " << global_match.score;
+    RegisterGlobalMatchFailure();
+    return nullptr;
+  }
+
+  global_search_fail_streak_ = 0;
+  if (is_global_match_) {
+    return absl::make_unique<transform::Rigid2d>(local_pose);
+  }
+
+  const bool candidate_matches =
+      stable_global_candidate_.has_value() &&
+      (stable_global_candidate_->inverse() * *global_pose_observation)
+              .translation()
+              .norm() < kGlobalLockPositionTolerance &&
+      std::abs(common::NormalizeAngleDifference(
+          stable_global_candidate_->rotation().angle() -
+          global_pose_observation->rotation().angle())) <
+          kGlobalLockAngularTolerance;
+  if (!candidate_matches) {
+    stable_global_candidate_ = *global_pose_observation;
+    stable_global_candidate_frames_ = 1;
+  } else {
+    ++stable_global_candidate_frames_;
+  }
+
+  if (stable_global_candidate_frames_ < kGlobalLockStableFrames) {
+    LOG_EVERY_N(INFO, 5)
+        << "Global candidate pending: " << stable_global_candidate_frames_ << "/"
+        << kGlobalLockStableFrames << " stable searches, score "
+        << global_match.score;
+    return nullptr;
+  }
+
+  is_global_match_ = true;
+  relocation_active_ = false;
+  active_set_pose_ = 0;
+  stable_global_candidate_.reset();
+  stable_global_candidate_frames_ = 0;
+  LOG(INFO) << "Global localization locked after "
+            << kGlobalLockStableFrames << " stable searches at map pose "
+            << *global_pose_observation;
+  return absl::make_unique<transform::Rigid2d>(local_pose);
+}
+
+/**
+ * @brief 处理点云数据, 进行扫描匹配, 将点云写成地图
+ * 
+ * @param[in] sensor_id 点云数据对应的话题名称
+ * @param[in] unsynchronized_data 传入的点云数据
+ * @return std::unique_ptr<LocalTrajectoryBuilder2D::MatchingResult> 匹配后的结果
+ */
+// 重定位时设置目标绝对位姿 (local 系).
+// 前 30 个匹配帧使用该位姿并注入 extrapolator; 全局定位状态同时清零,
+// 随后通过连续稳定候选确认后再锁定.
+void LocalTrajectoryBuilder2D::SetPose(
+    const transform::Rigid3d& pose,
+    const transform::Rigid3d& relocation_global_target) {
+  set_pose_ = pose;
+  relocation_global_target_ = relocation_global_target;
+  last_accepted_pose_ = transform::Project2D(pose);
+  has_accepted_pose_ = true;
+  active_set_pose_ = 30;  // 连续 30 帧使用目标位姿 (约1秒, 激光30Hz)
+  relocation_active_ = true;
+  is_global_match_ = false;
+  stable_global_candidate_.reset();
+  stable_global_candidate_frames_ = 0;
+  global_search_frame_counter_ = 0;
+  global_search_fail_streak_ = 0;
+  // 重定位刚开始: 前 50 帧强制快速插数据 (max_num_range_data=50)
+  // 跳过 motion filter (位姿固定时 motion filter 会挡掉所有插入 ->
+  // 子图空 -> 局部匹配无约束 -> 位推漂移问题)
+  simular_valid_ = false;
+  force_insert_remaining_ = 50;
+}
+
+// 设置全局栅格地图 (由外部 PGM 转换加载)
+// 之后每帧 ScanMatch 先在全局地图上小窗搜索并结构化打分. 单帧达到阈值
+// 只建立候选, 连续稳定后才锁定; 未确认或验证失败时仍走局部 submap 匹配.
+void LocalTrajectoryBuilder2D::SetGlobalMap(
+    std::shared_ptr<const ProbabilityGrid> global_map) {
+  global_map_ = global_map;
+  is_global_match_ = false;
+  stable_global_candidate_.reset();
+  stable_global_candidate_frames_ = 0;
+  global_search_fail_streak_ = 0;
+  global_search_frame_counter_ = 0;
+  LOG(INFO) << "Set global map for global localization: "
+            << (global_map_ ? "valid" : "null");
+}
+
+std::unique_ptr<LocalTrajectoryBuilder2D::MatchingResult>
+LocalTrajectoryBuilder2D::AddRangeData(
+    const std::string& sensor_id, const transform::Rigid3d& locale_in_global,
+    const sensor::TimedPointCloudData& unsynchronized_data) {
+  
+  // Step: 1 进行多个雷达点云数据的时间同步, 点云的坐标是相对于tracking_frame的
+  auto synchronized_data =
+      range_data_collator_.AddRangeData(sensor_id, unsynchronized_data);
+  if (synchronized_data.ranges.empty()) {
+    LOG(INFO) << "Range data collator filling buffer.";
+    return nullptr;
+  }
+
+  const common::Time& time = synchronized_data.time;
+  // Initialize extrapolator now if we do not ever use an IMU.
+  // 如果不用imu, 就在雷达这初始化位姿推测器
+  if (!options_.use_imu_data()) {
+    InitializeExtrapolator(time);
+  }
+
+  if (extrapolator_ == nullptr) {
+    // Until we've initialized the extrapolator with our first IMU message, we
+    // cannot compute the orientation of the rangefinder.
+    LOG(INFO) << "Extrapolator not yet initialized.";
+    return nullptr;
+  }
+
+  CHECK(!synchronized_data.ranges.empty());
+  // TODO(gaschler): Check if this can strictly be 0.
+  CHECK_LE(synchronized_data.ranges.back().point_time.time, 0.f);
+
+  // 计算第一个点的时间
+  const common::Time time_first_point =
+      time +
+      common::FromSeconds(synchronized_data.ranges.front().point_time.time);
+  // 只有在extrapolator_初始化时, GetLastPoseTime()是common::Time::min()
+  if (time_first_point < extrapolator_->GetLastPoseTime()) {
+    LOG(INFO) << "Extrapolator is still initializing.";
+    return nullptr;
+  }
+
+  std::vector<transform::Rigid3f> range_data_poses;
+  range_data_poses.reserve(synchronized_data.ranges.size());
+  bool warned = false;
+
+  // 预测得到每一个时间点的位姿
+  for (const auto& range : synchronized_data.ranges) {
+    common::Time time_point = time + common::FromSeconds(range.point_time.time);
+    // 如果该时间比上次预测位姿的时间还要早,说明这个点的时间戳往回走了, 就报错
+    if (time_point < extrapolator_->GetLastExtrapolatedTime()) {
+      // 一个循环只报一次错
+      if (!warned) {
+        LOG(ERROR)
+            << "Timestamp of individual range data point jumps backwards from "
+            << extrapolator_->GetLastExtrapolatedTime() << " to " << time_point;
+        warned = true;
+      }
+      time_point = extrapolator_->GetLastExtrapolatedTime();
+    }
+    
+    // Step: 2 预测出 每个点的时间戳时刻, tracking frame 在 local slam 坐标系下的位姿
+    range_data_poses.push_back(
+        extrapolator_->ExtrapolatePose(time_point).cast<float>());
+  }
+
+  if (num_accumulated_ == 0) {
+    // 'accumulated_range_data_.origin' is uninitialized until the last
+    // accumulation.
+    accumulated_range_data_ = sensor::RangeData{{}, {}, {}};
+  }
+
+  // Drop any returns below the minimum range and convert returns beyond the
+  // maximum range into misses.
+  // 对每个数据点进行处理
+  for (size_t i = 0; i < synchronized_data.ranges.size(); ++i) {
+    // 获取在tracking frame 下点的坐标
+    const sensor::TimedRangefinderPoint& hit =
+        synchronized_data.ranges[i].point_time;
+    // 将点云的origins坐标转到 local slam 坐标系下
+    const Eigen::Vector3f origin_in_local =
+        range_data_poses[i] *
+        synchronized_data.origins.at(synchronized_data.ranges[i].origin_index);
+    
+    // Step: 3 运动畸变的去除, 将相对于tracking_frame的hit坐标 转成 local坐标系下的坐标
+    sensor::RangefinderPoint hit_in_local =
+        range_data_poses[i] * sensor::ToRangefinderPoint(hit);
+    
+    // 计算这个点的距离, 这里用的是去畸变之后的点的距离
+    const Eigen::Vector3f delta = hit_in_local.position - origin_in_local;
+    const float range = delta.norm();
+    
+    // param: min_range max_range
+    if (range >= options_.min_range()) {
+      if (range <= options_.max_range()) {
+        // 在这里可以看到, returns里保存的是local slam下的去畸变之后的点的坐标
+        accumulated_range_data_.returns.push_back(hit_in_local);
+      } else {
+        // Step: 4 超过max_range时的处理: 用一个距离进行替代, 并放入misses里
+        hit_in_local.position =
+            origin_in_local +
+            // param: missing_data_ray_length, 是个比例, 不是距离
+            options_.missing_data_ray_length() / range * delta;
+        accumulated_range_data_.misses.push_back(hit_in_local);
+      }
+    }
+  } // end for
+
+  // 有一帧有效的数据了
+  ++num_accumulated_;
+
+  // param: num_accumulated_range_data 几帧有效的点云数据进行一次扫描匹配
+  if (num_accumulated_ >= options_.num_accumulated_range_data()) {
+    // 计算2次有效点云数据的的时间差
+    const common::Time current_sensor_time = synchronized_data.time;
+    absl::optional<common::Duration> sensor_duration;
+    if (last_sensor_time_.has_value()) {
+      sensor_duration = current_sensor_time - last_sensor_time_.value();
+    }
+    last_sensor_time_ = current_sensor_time;
+
+    // 重置变量
+    num_accumulated_ = 0;
+
+    // 获取机器人当前姿态
+    const transform::Rigid3d gravity_alignment = transform::Rigid3d::Rotation(
+        extrapolator_->EstimateGravityOrientation(time));
+
+    // TODO(gaschler): This assumes that 'range_data_poses.back()' is at time
+    // 'time'.
+    // 以最后一个点的时间戳估计出的坐标为这帧数据的原点
+    accumulated_range_data_.origin = range_data_poses.back().translation();
+    
+    return AddAccumulatedRangeData(
+        time, locale_in_global,
+        // 将点云变换到local原点处, 且姿态为0
+        TransformToGravityAlignedFrameAndFilter(
+            gravity_alignment.cast<float>() * range_data_poses.back().inverse(),
+            accumulated_range_data_),
+        gravity_alignment, sensor_duration);
+  }
+
+  return nullptr;
+}
+
+/**
+ * @brief 进行扫描匹配, 将点云写入地图
+ * 
+ * @param[in] time 点云的时间戳
+ * @param[in] gravity_aligned_range_data 原点位于local坐标系原点处的点云
+ * @param[in] gravity_alignment 机器人当前姿态
+ * @param[in] sensor_duration 2帧点云数据的时间差
+ * @return std::unique_ptr<LocalTrajectoryBuilder2D::MatchingResult> 
+ */
+std::unique_ptr<LocalTrajectoryBuilder2D::MatchingResult>
+LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
+    const common::Time time, const transform::Rigid3d& locale_in_global,
+    const sensor::RangeData& gravity_aligned_range_data,
+    const transform::Rigid3d& gravity_alignment,
+    const absl::optional<common::Duration>& sensor_duration) {
+  // 如果处理完点云之后数据为空, 就报错. 使用单线雷达时不要设置min_z
+  if (gravity_aligned_range_data.returns.empty()) {
+    LOG(WARNING) << "Dropped empty horizontal range data.";
+    return nullptr;
+  }
+
+  // Computes a gravity aligned pose prediction.
+  // 进行位姿的预测, 先验位姿
+  transform::Rigid3d non_gravity_aligned_pose_prediction =
+      extrapolator_->ExtrapolatePose(time);
+  // 重定位设置的绝对位姿生效 (连续多帧), 覆盖 extrapolator 预测,
+  // 让新轨迹从目标位姿开始匹配, 防止新轨迹从错误预测起步漂移
+  // 同时把 set_pose 注入 extrapolator, 让后续预测也从目标位姿开始
+  // (否则新轨迹 extrapolator 从 identity 积分, 预测起点与 set_pose 差数米,
+  //  每帧预测偏导致匹配被带偏, 表现为重定位后飘回错误位置)
+  if (active_set_pose_ > 0) {
+    --active_set_pose_;
+    non_gravity_aligned_pose_prediction = set_pose_;
+    extrapolator_->AddPose(time, set_pose_);
+    LOG(INFO) << "Using set pose for scan matching: " << set_pose_;
+  }
+  // 将三维位姿先旋转到姿态为0, 再取xy坐标将三维位姿转成二维位姿
+  const transform::Rigid2d pose_prediction = transform::Project2D(
+      non_gravity_aligned_pose_prediction * gravity_alignment.inverse());
+
+  // Step: 7 对 returns点云 进行自适应体素滤波，返回的点云的数据类型是PointCloud
+  const sensor::PointCloud& filtered_gravity_aligned_point_cloud =
+      sensor::AdaptiveVoxelFilter(gravity_aligned_range_data.returns,
+                                  options_.adaptive_voxel_filter_options());
+  if (filtered_gravity_aligned_point_cloud.empty()) {
+    return nullptr;
+  }
+
+  // local map frame <- gravity-aligned frame
+  // 扫描匹配, 进行点云与submap的匹配 (有全局地图时先尝试全局匹配)
+  std::unique_ptr<transform::Rigid2d> pose_estimate_2d =
+      ScanMatch(time, pose_prediction, locale_in_global,
+                filtered_gravity_aligned_point_cloud);
+
+  if (pose_estimate_2d == nullptr) {
+    LOG(WARNING) << "Scan matching failed.";
+    return nullptr;
+  }
+
+  // 将二维坐标旋转回之前的姿态
+  const transform::Rigid3d pose_estimate =
+      transform::Embed3D(*pose_estimate_2d) * gravity_alignment;
+  const bool pose_was_matched =
+      last_pose_source_ != PoseSource::kExtrapolation;
+  // 校准位姿估计器 (无条件回喂):
+  // timed_pose_queue_ 靠 AddPose 填充, 若 EXTRAPOLATION 帧不回喂,
+  // 队列停在最近匹配位姿 -> 位推不再更新 -> 钉在原地 (实测 local_pred
+  // 钉 (0,0), 全局搜索中心跟着停 -> 恶性循环).
+  // 防漂移靠全局搜索中心锚定 last_accepted_pose_ + Ceres 从位推起步
+  // 在全局地图上收敛 (拉回正确位置), 而不是靠不回喂.
+  extrapolator_->AddPose(time, pose_estimate);
+
+  // Step: 8 将 原点位于local坐标系原点处的点云 变换成 原点位于匹配后的位姿处的点云
+  sensor::RangeData range_data_in_local =
+      TransformRangeData(gravity_aligned_range_data,
+                         transform::Embed3D(pose_estimate_2d->cast<float>()));
+  
+  // 只有经过匹配验证的帧才写入 submap / pose graph. 低分拒绝帧仍发布
+  // 位推以维持跟踪和时序, 但不能把错误位姿下的点云写进子图; 否则错误
+  // 观测会污染下一次局部匹配, 形成"越错越难拉回"的闭环.
+  std::unique_ptr<InsertionResult> insertion_result;
+  if (pose_was_matched) {
+    insertion_result = InsertIntoSubmap(
+        time, range_data_in_local, filtered_gravity_aligned_point_cloud,
+        pose_estimate, gravity_alignment.rotation());
+  } else {
+    LOG_EVERY_N(WARNING, 30)
+        << "Skipping submap insertion for unverified extrapolated pose";
+  }
+
+  // 计算耗时
+  const auto wall_time = std::chrono::steady_clock::now();
+  if (last_wall_time_.has_value()) {
+    const auto wall_time_duration = wall_time - last_wall_time_.value();
+    kLocalSlamLatencyMetric->Set(common::ToSeconds(wall_time_duration));
+    if (sensor_duration.has_value()) {
+      kLocalSlamRealTimeRatio->Set(common::ToSeconds(sensor_duration.value()) /
+                                   common::ToSeconds(wall_time_duration));
+    }
+  }
+  // 计算cpu耗时
+  const double thread_cpu_time_seconds = common::GetThreadCpuTimeSeconds();
+  if (last_thread_cpu_time_seconds_.has_value()) {
+    const double thread_cpu_duration_seconds =
+        thread_cpu_time_seconds - last_thread_cpu_time_seconds_.value();
+    if (sensor_duration.has_value()) {
+      kLocalSlamCpuRealTimeRatio->Set(
+          common::ToSeconds(sensor_duration.value()) /
+          thread_cpu_duration_seconds);
+    }
+  }
+  last_wall_time_ = wall_time;
+  last_thread_cpu_time_seconds_ = thread_cpu_time_seconds;
+
+  // 返回结果 
+  return absl::make_unique<MatchingResult>(
+      MatchingResult{time, pose_estimate, std::move(range_data_in_local),
+                     std::move(insertion_result)});
+}
+
+/**
+ * @brief 将处理后的雷达数据写入submap
+ * 
+ * @param[in] time 点云的时间
+ * @param[in] range_data_in_local 校正后的点云
+ * @param[in] filtered_gravity_aligned_point_cloud 自适应体素滤波后的点云
+ * @param[in] pose_estimate 扫描匹配后的三维位姿
+ * @param[in] gravity_alignment 
+ * @return std::unique_ptr<LocalTrajectoryBuilder2D::InsertionResult> 
+ */
+std::unique_ptr<LocalTrajectoryBuilder2D::InsertionResult>
+LocalTrajectoryBuilder2D::InsertIntoSubmap(
+    const common::Time time, const sensor::RangeData& range_data_in_local,
+    const sensor::PointCloud& filtered_gravity_aligned_point_cloud,
+    const transform::Rigid3d& pose_estimate,
+    const Eigen::Quaterniond& gravity_alignment) {
+  // 如果移动距离过小, 或者时间过短, 不进行地图的更新
+  // (仅当 simular_valid_ 为 true 时 motion filter 生效;
+  //  重定位刚开始 simular_valid_=false, 跳过过滤强制快速插数据)
+  if (motion_filter_.IsSimilar(time, pose_estimate) && simular_valid_) {
+    return nullptr;
+  }
+  // 强制插入帧计数递减: 重定位后前 50 帧 (force_insert_remaining_>0)
+  // 不管是否移动都插入; 减到 0 恢复 motion filter 正常过滤
+  if (force_insert_remaining_ > 0) {
+    --force_insert_remaining_;
+    if (force_insert_remaining_ == 0) {
+      simular_valid_ = true;
+      LOG(INFO) << "Relocation force insert done (50 frames), motion filter "
+                   "resumed";
+    }
+  }
+  // 将点云数据写入到submap中
+  std::vector<std::shared_ptr<const Submap2D>> insertion_submaps =
+      active_submaps_.InsertRangeData(range_data_in_local);
+  // 打印子图数据累计 (重定位刚开始时观察快速累积)
+  if (force_insert_remaining_ > 0) {
+    LOG(INFO) << "Relocation force insert, submap range data: "
+              << active_submaps_.submaps().front()->num_range_data()
+              << ", remaining: " << force_insert_remaining_;
+  }
+
+  // 生成InsertionResult格式的数据进行返回
+  return absl::make_unique<InsertionResult>(InsertionResult{
+      std::make_shared<const TrajectoryNode::Data>(TrajectoryNode::Data{
+          time,
+          gravity_alignment,
+          filtered_gravity_aligned_point_cloud,  // 这里存的是体素滤波后的点云, 不是校准后的点云
+          pose_estimate}),
+      std::move(insertion_submaps)});
+}
+
+// 将IMU数据加入到Extrapolator中
+void LocalTrajectoryBuilder2D::AddImuData(const sensor::ImuData& imu_data) {
+  CHECK(options_.use_imu_data()) << "An unexpected IMU packet was added.";
+  InitializeExtrapolator(imu_data.time);
+  extrapolator_->AddImuData(imu_data);
+}
+
+// 将里程计数据加入到Extrapolator中
+void LocalTrajectoryBuilder2D::AddOdometryData(
+    const sensor::OdometryData& odometry_data) {
+  if (extrapolator_ == nullptr) {
+    // Until we've initialized the extrapolator we cannot add odometry data.
+    LOG(INFO) << "Extrapolator not yet initialized.";
+    return;
+  }
+  extrapolator_->AddOdometryData(odometry_data);
+}
+
+// 如果Extrapolator没有初始化就进行初始化
+void LocalTrajectoryBuilder2D::InitializeExtrapolator(const common::Time time) {
+  // 如果已经初始化过了就直接返回
+  if (extrapolator_ != nullptr) {
+    return;
+  }
+
+  // 初始化位姿推测器
+  extrapolator_ = absl::make_unique<PoseExtrapolator>(
+      ::cartographer::common::FromSeconds(options_.pose_extrapolator_options()
+                                              .constant_velocity()
+                                              .pose_queue_duration()), // 0.001s
+      options_.pose_extrapolator_options()
+          .constant_velocity()
+          .imu_gravity_time_constant()); // 10
+  // 添加初始位姿
+  extrapolator_->AddPose(time, transform::Rigid3d::Identity());
+}
+
+void LocalTrajectoryBuilder2D::RegisterMetrics(
+    metrics::FamilyFactory* family_factory) {
+  auto* latency = family_factory->NewGaugeFamily(
+      "mapping_2d_local_trajectory_builder_latency",
+      "Duration from first incoming point cloud in accumulation to local slam "
+      "result");
+  kLocalSlamLatencyMetric = latency->Add({});
+  auto* real_time_ratio = family_factory->NewGaugeFamily(
+      "mapping_2d_local_trajectory_builder_real_time_ratio",
+      "sensor duration / wall clock duration.");
+  kLocalSlamRealTimeRatio = real_time_ratio->Add({});
+
+  auto* cpu_real_time_ratio = family_factory->NewGaugeFamily(
+      "mapping_2d_local_trajectory_builder_cpu_real_time_ratio",
+      "sensor duration / cpu duration.");
+  kLocalSlamCpuRealTimeRatio = cpu_real_time_ratio->Add({});
+  auto score_boundaries = metrics::Histogram::FixedWidth(0.05, 20);
+  auto* scores = family_factory->NewHistogramFamily(
+      "mapping_2d_local_trajectory_builder_scores", "Local scan matcher scores",
+      score_boundaries);
+  kRealTimeCorrelativeScanMatcherScoreMetric =
+      scores->Add({{"scan_matcher", "real_time_correlative"}});
+  auto cost_boundaries = metrics::Histogram::ScaledPowersOf(2, 0.01, 100);
+  auto* costs = family_factory->NewHistogramFamily(
+      "mapping_2d_local_trajectory_builder_costs", "Local scan matcher costs",
+      cost_boundaries);
+  kCeresScanMatcherCostMetric = costs->Add({{"scan_matcher", "ceres"}});
+  auto distance_boundaries = metrics::Histogram::ScaledPowersOf(2, 0.01, 10);
+  auto* residuals = family_factory->NewHistogramFamily(
+      "mapping_2d_local_trajectory_builder_residuals",
+      "Local scan matcher residuals", distance_boundaries);
+  kScanMatcherResidualDistanceMetric =
+      residuals->Add({{"component", "distance"}});
+  kScanMatcherResidualAngleMetric = residuals->Add({{"component", "angle"}});
+}
+
+}  // namespace mapping
+}  // namespace cartographer

@@ -1,0 +1,64 @@
+<?xml version="1.0"?>
+<!--
+  Copyright 2016 The Cartographer Authors
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
+<package format="3">
+  <name>cartographer_rviz</name>
+  <version>1.0.0</version>
+  <description>
+    This package provides RViz integration for the 2D-only edition of
+    Cartographer, including visualization of 2D submaps and trajectories.
+  </description>
+  <maintainer email="cartographer-owners@googlegroups.com">
+    The Cartographer Authors
+  </maintainer>
+  <license>Apache 2.0</license>
+
+  <url>https://github.com/cartographer-project/cartographer_ros</url>
+
+  <author email="google-cartographer@googlegroups.com">
+    The Cartographer Authors
+  </author>
+
+  <!-- ROS 2 适配: catkin -> ament_cmake (原来还有 build_depend git,
+       本工作区不依赖构建期 git 取版本, 故去掉) -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend version_gte="1.0.0">cartographer</depend>
+  <depend version_gte="1.0.0">cartographer_ros</depend>
+  <depend version_gte="1.0.0">cartographer_ros_msgs</depend>
+  <depend>libqt5-core</depend>
+  <depend>libqt5-gui</depend>
+  <depend>libqt5-widgets</depend>
+  <depend>qtbase5-dev</depend>
+  <!-- ROS 2 适配: CMakeLists 里 find_package(PCL REQUIRED COMPONENTS common)
+       并 target_link_libraries(pcl_common) (cartographer_ros 的
+       msg_conversion.h 会 include pcl 头, 但这些头不在默认搜索路径内)。
+       原 ROS 1 靠 catkin 的传递依赖带进来, ament 下须显式声明。 -->
+  <depend>libpcl-all-dev</depend>
+  <!-- ROS 2 适配: roscpp/roslib/rviz/message_runtime -> rclcpp + rviz2 拆分后的包 -->
+  <depend>rclcpp</depend>
+  <depend>rviz_common</depend>
+  <depend>rviz_rendering</depend>
+  <depend>pluginlib</depend>
+  <depend>tf2_ros</depend>
+
+  <export>
+    <!-- ROS 2 适配: ROS 1 的 <rviz plugin="..."/> 改为 rviz_common 的插件描述声明 -->
+    <build_type>ament_cmake</build_type>
+    <rviz_common plugin="${prefix}/plugin_description.xml"/>
+  </export>
+</package>

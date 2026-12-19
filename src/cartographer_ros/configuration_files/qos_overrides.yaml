@@ -1,0 +1,23 @@
+# QoS 覆盖配置 (ROS 2 Foxy rosbag2)
+#
+# 为什么需要这个文件
+# ------------------
+# /tf_static 是 "latched" 话题: 发布者只用 transient_local (持久化) QoS
+# 发一次, 晚加入的订阅者也能收到。而 ROS 2 Foxy 的 `ros2 bag play` 默认
+# 用 volatile QoS 回放, 于是 /tf_static 只在回放瞬间发一次就没了,
+# cartographer_node 启动稍晚就永久收不到静态 TF, 结果所有点云都因为
+# 查不到 imu_link/laser_link 而报:
+#   Warning: Invalid frame ID "imu_link" passed to canTransform ...
+# 建图完全无法进行。
+#
+# 这里强制 /tf_static 以 transient_local + reliable 回放, 复现 ROS 1
+# `rosbag play` 的 latched 语义。
+#
+# 用法:
+#   ros2 bag play <bag> --qos-profile-overrides-path /path/to/qos_overrides.yaml
+
+/tf_static:
+  durability: transient_local
+  reliability: reliable
+  history: keep_all
+  depth: 100

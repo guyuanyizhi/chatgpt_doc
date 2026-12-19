@@ -1,0 +1,91 @@
+<launch>
+  <!--
+    Cartographer 2D 纯定位 - shunfeng.bag (无 rviz, 低打印)
+    两种用法:
+
+    方式A: 脚本 (推荐):
+      ./scripts/run_localization.sh [rate]      # 自动处理参数/清理/日志
+
+    方式B: launch 直接启动:
+      roslaunch cartographer_ros shunfeng_2d_localization.launch
+      roslaunch cartographer_ros shunfeng_2d_localization.launch rate:=5.0
+
+    重定位: 另开终端发布 /initialpose:
+      ./scripts/test_relocalization.sh           # 正确位姿
+      ./scripts/test_relocalization.sh wrong     # 错误位姿 (验证退回局部定位)
+
+    减少打印:
+      - lua 中 log_matches=false 关闭回环匹配逐条日志
+      - minloglevel: 0=INFO(默认) 1=WARNING 2=ERROR, 越大打印越少
+  -->
+  <param name="/use_sim_time" value="true" />
+
+  <!-- 屏蔽 tf2 的 TF_OLD_DATA / TF_REPEATED_DATA 警告刷屏
+       (bag 自带 TF 时间戳乱序导致, 不影响定位功能) -->
+  <rosparam param="/cartographer_node/rosconsole/logger_level/tf2">ERROR</rosparam>
+  <rosparam param="/cartographer_node/rosconsole/logger_level/tf2_ros">ERROR</rosparam>
+
+  <!-- 已保存的全局地图 (工作区 maps/ 目录, 由 save_map.sh 生成)
+       推荐用脚本: ./scripts/run_localization.sh [rate]
+       或传参: roslaunch ... load_state_filename:=/path/map.pbstream global_map_pgm:=/path/map -->
+  <arg name="load_state_filename" default="/home/senad/cartographer_detailed_comments_ws/maps/shunfeng_map.pbstream" />
+  <arg name="configuration_basename" default="shunfeng_2d_localization.lua" />
+  <arg name="bag_filename" default="/home/senad/shunfeng.bag" />
+  <!-- glog 日志级别: 0=INFO 1=WARNING 2=ERROR (默认保留INFO) -->
+  <arg name="minloglevel" default="0" />
+  <!-- bag 播放倍速 -->
+  <arg name="rate" default="1.0" />
+  <!-- 是否由 launch 自动播放 bag; 手动播放时设 false 避免双重播放冲突 -->
+  <arg name="play_bag" default="true" />
+  <!-- 全局栅格地图 PGM (不含扩展名): 非空时启用全局定位
+       (每帧点云在全局地图上暴力搜索匹配打分, 分数高用全局定位, 低用局部定位)
+       由 save_map.sh 从 pbstream 导出生成 -->
+  <arg name="global_map_pgm" default="/home/senad/cartographer_detailed_comments_ws/maps/shunfeng_map" />
+
+  <!-- 开机初始位姿 (map 系): 以 launch 参数传入, 写成 ROS 参数
+       /set_inital_pose_*, cartographer_node 启动时读取并作为初始位姿.
+       上层 (web/导航启动) 用法:
+         roslaunch cartographer_ros shunfeng_2d_localization.launch \
+           set_inital_pose_x:=5.27 set_inital_pose_y:=0.29 \
+           set_inital_pose_oz:=0.5 set_inital_pose_ow:=0.866
+       这些参数一旦声明就以参数为准: 默认全 0 + ow=1 即"从地图原点开始".
+       (只有完全没有声明这些参数的启动方式, 才会回退 last_pose_file) -->
+  <arg name="set_inital_pose_x" default="0.0" />
+  <arg name="set_inital_pose_y" default="0.0" />
+  <arg name="set_inital_pose_z" default="0.0" />
+  <arg name="set_inital_pose_ox" default="0.0" />
+  <arg name="set_inital_pose_oy" default="0.0" />
+  <arg name="set_inital_pose_oz" default="0.0" />
+  <arg name="set_inital_pose_ow" default="1.0" />
+
+  <param name="/set_inital_pose_x" value="$(arg set_inital_pose_x)" />
+  <param name="/set_inital_pose_y" value="$(arg set_inital_pose_y)" />
+  <param name="/set_inital_pose_z" value="$(arg set_inital_pose_z)" />
+  <param name="/set_inital_pose_ox" value="$(arg set_inital_pose_ox)" />
+  <param name="/set_inital_pose_oy" value="$(arg set_inital_pose_oy)" />
+  <param name="/set_inital_pose_oz" value="$(arg set_inital_pose_oz)" />
+  <param name="/set_inital_pose_ow" value="$(arg set_inital_pose_ow)" />
+
+  <!-- Cartographer 节点 (纯定位模式)
+       output=log: 输出到日志文件(不刷屏终端). bag 自带 TF 时间戳乱序
+       会产生大量 TF_OLD_DATA 警告 (tf2 库 std::cerr 直出, 无法配置抑制),
+       改 log 后终端干净, 需要时查看 ~/.ros/log/ 下的日志文件 -->
+  <node name="cartographer_node" pkg="cartographer_ros"
+      type="cartographer_node" args="
+          -configuration_directory $(find cartographer_ros)/configuration_files
+          -configuration_basename $(arg configuration_basename)
+          -load_state_filename $(arg load_state_filename)
+          -global_map_pgm $(arg global_map_pgm)
+          --minloglevel=$(arg minloglevel)"
+      output="log">
+    <!-- 单激光 remap: cartographer 订阅 /scan_1, 重映射到 bag 的 /scan -->
+    <remap from="/scan_1" to="/scan" />
+    <remap from="/imu" to="/imu" />
+    <remap from="/odom" to="/odom" />
+  </node>
+
+  <!-- 播放 bag (提供激光/IMU/TF 数据); play_bag:=false 时手动播放 -->
+  <node name="playbag" pkg="rosbag" type="play"
+      args="--clock $(arg bag_filename) --rate $(arg rate) --delay 1.0"
+      if="$(arg play_bag)" />
+</launch>
