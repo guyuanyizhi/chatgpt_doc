@@ -332,6 +332,10 @@ Node::Node(
       [this]() { PublishConstraintList(); }));
   // 纯定位模式: 订阅 /initialpose, 收到后触发重定位
   if (node_options_.pure_location_mode) {
+    reset_status_ = this->create_publisher<::std_msgs::msg::String>(
+        "localization/relocalization_status", 10);
+    wall_timers_.push_back(this->create_wall_timer(
+        std::chrono::milliseconds(100), [this]() { PollSoftPose(); }));
     using Mode = ::std_srvs::srv::SetBool;
     service_servers_.push_back(this->create_service<Mode>(
         "set_hard_relocalization",
@@ -343,6 +347,10 @@ Node::Node(
             response->success = false;
             response->message = "Requires frozen pbstream and PGM localization";
             return;
+          }
+          if (request->data && preview_) {
+            preview_.reset();
+            ReportReset("CANCELLED");
           }
           hard_relocalization_ = request->data;
           response->success = true;
@@ -486,7 +494,7 @@ void Node::PublishLocalTrajectoryData() {
   // 冻结轨迹也会发布 map->odom TF, 与活动定位轨迹的 TF 冲突,
   // 导致 tf 中 map->odom 在两个值间跳动, 表现为"重定位后位置飘"
   const auto trajectory_states = map_builder_bridge_->GetTrajectoryStates();
-  for (const auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
+  for (auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
     // entry.first 是轨迹 id, entry.second 是 LocalTrajectoryData
 
     // 只发布 ACTIVE 轨迹的 TF, 跳过 FROZEN / FINISHED / DELETED:
@@ -500,6 +508,24 @@ void Node::PublishLocalTrajectoryData() {
     }
 
     // 获取对应轨迹id的trajectory_data
+    // Change the publication snapshot only. TF, pose and matched cloud use
+    // the same transform. Never feed a visual transition into the pose graph.
+    if (entry.first == handoff_id_) {
+      auto& data = entry.second;
+      const auto stamp = data.local_slam_data->time;
+      if (!handoff_start_) handoff_start_ = stamp;
+      const double t = carto::common::ToSeconds(stamp - *handoff_start_) / .8;
+      if (t >= 1.) {
+        handoff_id_ = -1;
+        if (!preview_) ReportReset("HANDOFF_COMPLETE");
+      } else {
+        const double u = std::max(0., t);
+        const double remaining = 1. - u * u * (3. - 2. * u);
+        data.local_to_map = data.local_to_map * carto::transform::Embed3D(
+            carto::transform::Rigid2d(remaining * handoff_offset_.translation(),
+                remaining * handoff_offset_.rotation().angle()));
+      }
+    }
     const auto& trajectory_data = entry.second;
 
     // 获取对应轨迹id的extrapolator
@@ -1202,6 +1228,118 @@ void Node::HandleInitialPose(
             << msg->pose.pose.position.y << ", " << msg->pose.pose.position.z
             << ")";
 
+  preview_.reset();
+  if (hard_relocalization_) {
+    CommitReset(pose, pose);
+    return;
+  }
+  const auto& options = trajectory_options_.trajectory_builder_options
+                            .trajectory_builder_2d_options();
+  if (!global_map_ || !options.use_global_localization() || !map_trajectory_id_) {
+    ReportReset("NO_REFERENCE");
+    return;
+  }
+  preview_id_ = -1;
+  preview_stamp_.reset();
+  preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  preview_ = std::make_shared<Preview>(options, global_map_,
+      carto::transform::Embed3D(carto::transform::Project2D(pose)));
+  ReportReset("SEARCHING");
+}
+
+void Node::ReportReset(const std::string& status) {
+  ::std_msgs::msg::String msg;
+  msg.data = status;
+  reset_status_->publish(msg);
+  LOG(INFO) << "Relocalization: " << status;
+}
+
+void Node::PollSoftPose() {
+  // Default mutually exclusive ROS callbacks own request state. The worker
+  // captures only an isolated matcher and a read-only scan snapshot.
+  if (preview_ && std::chrono::steady_clock::now() >= preview_deadline_) {
+    preview_.reset();
+    ReportReset("TIMEOUT");
+  }
+  PoseResult result;
+  if (preview_result_.valid()) {
+    if (preview_result_.wait_for(std::chrono::seconds(0)) !=
+        std::future_status::ready) return;
+    auto owner = std::move(running_preview_);
+    try {
+      auto value = preview_result_.get();
+      if (owner == preview_) result = value;
+    } catch (const std::exception& error) {
+      LOG(ERROR) << error.what();
+      if (owner == preview_) {
+        preview_.reset();
+        ReportReset("SEARCH_FAILED");
+      }
+    }
+  }
+  if (!preview_) return;
+  std::shared_ptr<const MapBuilderBridge::LocalTrajectoryData::LocalSlamData> scan;
+  Rigid3d old_pose = Rigid3d::Identity();
+  {
+    absl::MutexLock lock(&mutex_);
+    const auto states = map_builder_bridge_->GetTrajectoryStates();
+    for (const auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
+      const auto state = states.find(entry.first);
+      if (state == states.end() || state->second != TrajectoryState::ACTIVE) continue;
+      if (scan || (preview_id_ >= 0 && preview_id_ != entry.first)) {
+        preview_.reset();
+        ReportReset("TRAJECTORY_CHANGED");
+        return;
+      }
+      preview_id_ = entry.first;
+      scan = entry.second.local_slam_data;
+      old_pose = entry.second.local_to_map * scan->local_pose;
+    }
+  }
+  if (!scan) return;
+  const double age = carto::common::ToSeconds(FromRos(this->now()) - scan->time);
+  if (age < -.1 || age > .5 || (preview_stamp_ &&
+      carto::common::ToSeconds(scan->time - *preview_stamp_) > .5)) {
+    if (result || preview_stamp_) {
+      preview_.reset();
+      ReportReset("STALE_SCAN");
+    }
+    return;
+  }
+  if (preview_stamp_ && scan->time < *preview_stamp_) {
+    preview_.reset();
+    ReportReset("STALE_SCAN");
+    return;
+  }
+  if (result) {
+    preview_.reset();
+    const auto target = *result * carto::transform::Embed3D(
+        carto::transform::Project2D(scan->local_pose));
+    if (target.IsValid() && target.translation().allFinite())
+      CommitReset(target, old_pose);
+    else ReportReset("INVALID_TARGET");
+    return;
+  }
+  if (preview_stamp_ && scan->time <= *preview_stamp_) return;
+  preview_stamp_ = scan->time;
+  running_preview_ = preview_;
+  try {
+    preview_result_ = std::async(std::launch::async, [search = preview_, scan]() {
+      return search->Observe(scan->time, scan->local_pose, scan->range_data_in_local);
+    });
+  } catch (const std::exception& error) {
+    LOG(ERROR) << error.what();
+    running_preview_.reset();
+    preview_.reset();
+    ReportReset("SEARCH_FAILED");
+  }
+}
+
+void Node::CommitReset(const Rigid3d& pose, const Rigid3d& old_pose) {
+  if (!ValidateTrajectoryOptions(trajectory_options_)) {
+    ReportReset("INVALID_OPTIONS");
+    return;
+  }
   // Step: 0 删除所有已结束的轨迹 (上一轮残留 + 本轮即将 Finish 的),
   // 只保留 FROZEN 基准轨迹 (全局地图) 和本轮新建的活动轨迹.
   // 时序 (防崩溃, 实测快速多次重定位零崩溃):
@@ -1259,6 +1397,7 @@ void Node::HandleInitialPose(
 
   if (relative_to_trajectory_id < 0) {
     LOG(ERROR) << "No trajectory to relocalize relative to.";
+    ReportReset("RESET_FAILED");
     return;
   }
   LOG(INFO) << "Relocalizing relative to trajectory "
@@ -1275,6 +1414,7 @@ void Node::HandleInitialPose(
   if (!base_pose_at_time.has_value()) {
     LOG(ERROR) << "Trajectory " << relative_to_trajectory_id
                << " has no pose nodes; refusing unsafe relocalization.";
+    ReportReset("RESET_FAILED");
     return;
   }
 
@@ -1297,6 +1437,7 @@ void Node::HandleInitialPose(
           if (status.code != ::cartographer_ros_msgs::msg::StatusCode::OK) {
             LOG(ERROR) << "Failed to finish trajectory " << entry.first << ": "
                        << status.message;
+            ReportReset("FINISH_FAILED");
             return;
           }
           LOG(INFO) << "Finished previous trajectory " << entry.first;
@@ -1342,10 +1483,12 @@ void Node::HandleInitialPose(
   // Step: 4 校验并添加新轨迹
   if (!ValidateTrajectoryOptions(trajectory_options)) {
     LOG(ERROR) << "Invalid trajectory options for relocalization.";
+    ReportReset("RESET_FAILED");
     return;
   }
   if (!ValidateTopicNames(trajectory_options)) {
     LOG(ERROR) << "Topics are already used by another trajectory.";
+    ReportReset("RESET_FAILED");
     return;
   }
   const int new_trajectory_id = AddTrajectory(trajectory_options);
@@ -1368,11 +1511,20 @@ void Node::HandleInitialPose(
       new_trajectory_id, ::cartographer::transform::Rigid3d::Identity(), pose);
   // PublishLocalTrajectoryData initializes the TF extrapolator from the
   // first SLAM result. A delayed scan may predate the reset callback.
-  LOG(INFO) << (hard_relocalization_ ? "HARD" : "SOFT")
-            << " reference=" << relative_to_trajectory_id
-            << " active=" << new_trajectory_id
-            << " at map pose (" << msg->pose.pose.position.x << ", "
-            << msg->pose.pose.position.y << ")";
+  handoff_id_ = -1;
+  handoff_start_.reset();
+  handoff_offset_ = carto::transform::Project2D(pose).inverse() *
+                    carto::transform::Project2D(old_pose);
+  // Do not interpolate through walls on a deliberate cross-map reset.
+  if (!hard_relocalization_ && handoff_offset_.translation().norm() <= .35 &&
+      std::abs(handoff_offset_.rotation().angle()) <= .52) {
+    handoff_id_ = new_trajectory_id;
+    ReportReset("BLENDING");
+  } else {
+    ReportReset(hard_relocalization_ ? "HARD_RESET" : "DIRECT_RESET");
+  }
+  LOG(INFO) << "reference=" << relative_to_trajectory_id
+            << " active=" << new_trajectory_id << " map pose " << pose;
 }
 
 // 周期性保存当前 map 系位姿到 last_pose_file, 供下次开机恢复位置.

@@ -27,6 +27,9 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "cartographer/common/fixed_ratio_sampler.h"
+#include <future>
+#include <chrono>
+#include "cartographer/mapping/soft_pose_search.h"
 #include "cartographer/mapping/2d/probability_grid.h"
 #include "cartographer/mapping/map_builder_interface.h"
 #include "cartographer/mapping/pose_extrapolator.h"
@@ -290,6 +293,22 @@ class Node : public ::rclcpp::Node {
   // These rclcpp::Service instances need to live for the lifetime of the node.
   // Default mutually exclusive callback group serializes mode and reset callbacks.
   bool hard_relocalization_ = false;
+  void PollSoftPose();
+  void ReportReset(const std::string& status);
+  void CommitReset(const ::cartographer::transform::Rigid3d& pose,
+                   const ::cartographer::transform::Rigid3d& old_pose);
+  using Preview = ::cartographer::mapping::SoftPoseSearch;
+  using PoseResult = absl::optional<::cartographer::transform::Rigid3d>;
+  std::shared_ptr<Preview> preview_, running_preview_;
+  std::future<PoseResult> preview_result_;
+  std::chrono::steady_clock::time_point preview_deadline_;
+  absl::optional<::cartographer::common::Time> preview_stamp_;
+  int preview_id_ = -1, handoff_id_ = -1;
+  absl::optional<::cartographer::common::Time> handoff_start_;
+  ::cartographer::transform::Rigid2d handoff_offset_ =
+      ::cartographer::transform::Rigid2d::Identity();
+  ::rclcpp::Publisher<::std_msgs::msg::String>::SharedPtr reset_status_;
+
   std::vector<::rclcpp::ServiceBase::SharedPtr> service_servers_;
   ::rclcpp::Service<cartographer_ros_msgs::srv::SubmapQuery>::SharedPtr
       submap_query_server_;

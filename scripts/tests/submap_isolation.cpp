@@ -1,5 +1,6 @@
 // Run against the real Cartographer 2D front end, without a ROS graph.
 #include <cmath>
+#include "cartographer/mapping/soft_pose_search.h"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -118,6 +119,26 @@ int main(int argc, char** argv) {
     }
   }
   map_from_local = id;
+  // Preview consumes snapshots only. Replaying a scan cannot grant a lock.
+  const auto click = transform::Embed3D(transform::Rigid2d({.25, 0.}, .1));
+  SoftPoseSearch preview(options, grid, click);
+  SoftPoseSearch miss(options, grid,
+      transform::Rigid3d::Translation(Eigen::Vector3d(2., 0., 0.)));
+  const auto offset = transform::Embed3D(transform::Rigid2d({4., -3.}, .6));
+  sensor::RangeData snapshot;
+  snapshot.origin = offset.translation().cast<float>();
+  for (const auto& point : good)
+    snapshot.returns.push_back({offset.cast<float>() * point.position});
+  for (int i = 0; i < 6; ++i) {
+    const auto t = common::FromUniversal(1000000000LL + 1000000LL * ++tick);
+    const auto result = preview.Observe(t, offset, snapshot);
+    if (preview.Observe(t, offset, snapshot) || miss.Observe(t, offset, snapshot))
+      throw std::runtime_error("Duplicate or wrong preview accepted");
+    if (i < 5 && result) throw std::runtime_error("Early preview lock");
+    if (i == 5 && (!result || (*result * offset).translation().norm() > .03 ||
+                   std::abs(transform::Project2D(*result * offset).rotation().angle()) > .02))
+      throw std::runtime_error("Incorrect preview transform");
+  }
   LocalTrajectoryBuilder2D hard(options, {"scan"});
   hard.EnableLocalOnly();
   hard.SetPose(id, id);
