@@ -20,6 +20,7 @@
 #include <memory>
 
 #include "absl/memory/memory.h"
+#include "cartographer/common/localization_guard.h"
 #include "cartographer/common/math.h"
 #include "cartographer/mapping/2d/probability_grid.h"
 #include "cartographer/metrics/family_factory.h"
@@ -165,6 +166,12 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
       *matching_submap->grid(), pose_observation.get(), &summary,
       options_.use_long_corridor_handling() ? &degeneracy : nullptr);
 
+  if (!summary.IsSolutionUsable() || !pose_observation->translation().allFinite() ||
+      !std::isfinite(pose_observation->rotation().angle())) {
+    last_pose_source_ = PoseSource::kExtrapolation;
+    return absl::make_unique<transform::Rigid2d>(pose_prediction);
+  }
+
   // ==================== 长走廊退化处理 (方案2) ====================
   // 条件数大 (约束矩阵病态) -> 处于长走廊/空旷等退化环境, 沿某个方向的
   // 约束很弱, 单纯依赖激光匹配会在该方向漂移. 策略:
@@ -267,7 +274,7 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
                  .norm()
           << "m";
     }
-    if (!local_match.valid ||
+    if (!local_match.valid || !std::isfinite(local_score) ||
         local_score < options_.local_score_threshold()) {
       // 局部打分低 -> 保留位推 (位姿外推结果), 不采用可能漂移的匹配位姿
       // 参照 ODOM_ESTIMATE: 直接返回位推 (pose_prediction).
@@ -289,7 +296,7 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
     // 但漂走的位姿在固定全局地图上分数必然低 -> 拒绝, 防漂移.
     // 手动重定位尚未稳定锁定时, 点选位置只是搜索中心, 不能用它否决
     // 由局部 submap 得到的位姿. 锁定后或普通运行阶段才做一致性检查.
-    if (global_map_ != nullptr &&
+    if (options_.use_global_localization() && global_map_ != nullptr &&
         (is_global_match_ || !relocation_active_)) {
       const transform::Rigid2d global_check_pose = transform::Project2D(
           locale_in_global * transform::Embed3D(*pose_observation));
@@ -302,7 +309,7 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
             << "Global consistency check: " << global_check_score
             << " (threshold " << options_.global_max_score() << ")";
       }
-      if (!global_check.valid ||
+      if (!global_check.valid || !std::isfinite(global_check_score) ||
           global_check_score < options_.global_max_score()) {
         // 局部位姿在全局地图上分低 -> submap 已漂/局部匹配飞走, 拒绝
         // 同样返回位推 (参照 ODOM_ESTIMATE)
@@ -466,13 +473,18 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   const transform::Rigid2d global_pose_from_accepted = transform::Project2D(
       locale_in_global * transform::Embed3D(last_accepted_pose_));
 
-  // 手动重定位时固定使用用户点选位置作为 0.35 m 搜索窗中心; 普通运行时
+  // 手动重定位时从点选位置按局部运动增量更新搜索中心; 普通运行时
   // 跟随运动预测. 预测相对上一次可信位姿突然跳变超过 1 m 时回退, 防止一次
   // 异常 odom 外推把后续搜索中心永久带飞.
   constexpr double kMaxSearchCenterPredictionDeviation = 1.0;
   transform::Rigid2d global_pose_prediction = global_pose_from_prediction;
   if (relocation_active_) {
-    global_pose_prediction = transform::Project2D(relocation_global_target_);
+    const auto& prediction = has_accepted_pose_ &&
+        (pose_prediction.translation() - last_accepted_pose_.translation()).norm() >
+            kMaxSearchCenterPredictionDeviation ? last_accepted_pose_ : pose_prediction;
+    global_pose_prediction = common::AdvanceMapPose(
+        transform::Project2D(relocation_global_target_),
+        transform::Project2D(set_pose_), prediction);
   } else if (has_accepted_pose_ &&
              (pose_prediction.translation() - last_accepted_pose_.translation())
                      .norm() > kMaxSearchCenterPredictionDeviation) {
@@ -484,7 +496,7 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   constexpr int kCorridorSearchIntervalFrames = 3;
   constexpr int kLockedSearchIntervalFrames = 3;
   bool should_search = false;
-  if (active_set_pose_ > 0 || relocation_active_) {
+  if (relocation_active_) {
     if (global_search_fail_streak_ < kRelocationBurstFrames ||
         global_search_frame_counter_ % 5 == 0) {
       should_search = true;
@@ -541,6 +553,12 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
       filtered_gravity_aligned_point_cloud, *global_map_,
       global_pose_observation.get(), &summary);
 
+  if (!summary.IsSolutionUsable() ||
+      !global_pose_observation->translation().allFinite() ||
+      !std::isfinite(global_pose_observation->rotation().angle())) {
+    RegisterGlobalMatchFailure();
+    return nullptr;
+  }
   const scan_matching::MatchScore global_match =
       real_time_correlative_scan_matcher_.OneShotMatchScore(
           *global_pose_observation, filtered_gravity_aligned_point_cloud,
@@ -556,7 +574,8 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
       << rtcsm_score << ", relocation " << relocation_active_
       << ", locked " << is_global_match_;
 
-  if (!global_match.valid || global_match.score < global_max_score_) {
+  if (!global_match.valid || !std::isfinite(global_match.score) ||
+      global_match.score < global_max_score_) {
     RegisterGlobalMatchFailure();
     return nullptr;
   }
@@ -582,15 +601,14 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
 
   const bool candidate_matches =
       stable_global_candidate_.has_value() &&
-      (stable_global_candidate_->inverse() * *global_pose_observation)
-              .translation()
-              .norm() < kGlobalLockPositionTolerance &&
-      std::abs(common::NormalizeAngleDifference(
-          stable_global_candidate_->rotation().angle() -
-          global_pose_observation->rotation().angle())) <
-          kGlobalLockAngularTolerance;
+      common::ConsistentCandidate(
+          common::AdvanceMapPose(*stable_global_candidate_,
+                                 candidate_local_anchor_, pose_prediction),
+          *global_pose_observation, kGlobalLockPositionTolerance,
+          kGlobalLockAngularTolerance);
   if (!candidate_matches) {
     stable_global_candidate_ = *global_pose_observation;
+    candidate_local_anchor_ = pose_prediction;
     stable_global_candidate_frames_ = 1;
   } else {
     ++stable_global_candidate_frames_;
@@ -606,7 +624,6 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
 
   is_global_match_ = true;
   relocation_active_ = false;
-  active_set_pose_ = 0;
   stable_global_candidate_.reset();
   stable_global_candidate_frames_ = 0;
   LOG(INFO) << "Global localization locked after "
@@ -632,8 +649,8 @@ void LocalTrajectoryBuilder2D::SetPose(
   relocation_global_target_ = relocation_global_target;
   last_accepted_pose_ = transform::Project2D(pose);
   has_accepted_pose_ = true;
-  active_set_pose_ = 30;  // 连续 30 帧使用目标位姿 (约1秒, 激光30Hz)
-  relocation_active_ = true;
+  pending_set_pose_ = true;
+  relocation_active_ = options_.use_global_localization() && global_map_ != nullptr;
   is_global_match_ = false;
   stable_global_candidate_.reset();
   stable_global_candidate_frames_ = 0;
@@ -830,20 +847,6 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   // 进行位姿的预测, 先验位姿
   transform::Rigid3d non_gravity_aligned_pose_prediction =
       extrapolator_->ExtrapolatePose(time);
-  // 重定位设置的绝对位姿生效 (连续多帧), 覆盖 extrapolator 预测,
-  // 让新轨迹从目标位姿开始匹配, 防止新轨迹从错误预测起步漂移
-  // 同时把 set_pose 注入 extrapolator, 让后续预测也从目标位姿开始
-  // (否则新轨迹 extrapolator 从 identity 积分, 预测起点与 set_pose 差数米,
-  //  每帧预测偏导致匹配被带偏, 表现为重定位后飘回错误位置)
-  if (active_set_pose_ > 0) {
-    --active_set_pose_;
-    non_gravity_aligned_pose_prediction = set_pose_;
-    extrapolator_->AddPose(time, set_pose_);
-    LOG(INFO) << "Using set pose for scan matching: " << set_pose_;
-  }
-  // 将三维位姿先旋转到姿态为0, 再取xy坐标将三维位姿转成二维位姿
-  const transform::Rigid2d pose_prediction = transform::Project2D(
-      non_gravity_aligned_pose_prediction * gravity_alignment.inverse());
 
   // Step: 7 对 returns点云 进行自适应体素滤波，返回的点云的数据类型是PointCloud
   const sensor::PointCloud& filtered_gravity_aligned_point_cloud =
@@ -852,6 +855,15 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   if (filtered_gravity_aligned_point_cloud.empty()) {
     return nullptr;
   }
+
+  // Consume the seed once, only on a usable scan. AddPose below is the
+  // sole feedback for this scan, even during manual relocalization.
+  if (pending_set_pose_) {
+    non_gravity_aligned_pose_prediction = set_pose_;
+    pending_set_pose_ = false;
+  }
+  const transform::Rigid2d pose_prediction = transform::Project2D(
+      non_gravity_aligned_pose_prediction * gravity_alignment.inverse());
 
   // local map frame <- gravity-aligned frame
   // 扫描匹配, 进行点云与submap的匹配 (有全局地图时先尝试全局匹配)

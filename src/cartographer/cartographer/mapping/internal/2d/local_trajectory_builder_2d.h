@@ -165,7 +165,7 @@ class LocalTrajectoryBuilder2D {
 
   // 重定位设置的目标绝对位姿 (local 系), >0 表示待生效
   transform::Rigid3d set_pose_ = transform::Rigid3d::Identity();
-  int active_set_pose_ = 0;
+  bool pending_set_pose_ = false;
   // 手动重定位锁定标志: 重定位后持续在固定上限窗口搜索, 直到全局候选
   // 连续稳定并锁定. 窗口始终不超过 SearchWindowMode 的硬上限.
   bool relocation_active_ = false;
@@ -209,6 +209,7 @@ class LocalTrajectoryBuilder2D {
   static constexpr double kGlobalLockAngularTolerance = 10. * M_PI / 180.;
   static constexpr int kGlobalSearchFailuresToUnlock = 3;
   absl::optional<transform::Rigid2d> stable_global_candidate_;
+  transform::Rigid2d candidate_local_anchor_ = transform::Rigid2d::Identity();
   int stable_global_candidate_frames_ = 0;
 
   // ==================== 长走廊退化 ====================

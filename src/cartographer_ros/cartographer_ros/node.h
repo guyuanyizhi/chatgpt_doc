@@ -89,7 +89,9 @@ class Node : public ::rclcpp::Node {
   void RunFinalOptimization();
 
   // Starts the first trajectory with the default topics.
-  void StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options);
+  void StartTrajectoryWithDefaultTopics(
+      TrajectoryOptions options,
+      absl::optional<::cartographer::transform::Rigid3d> target = absl::nullopt);
 
   // 缓存启动时的轨迹配置, 重定位时复用 (避免重新LoadOptions)
   void SetTrajectoryOptions(const TrajectoryOptions& options);

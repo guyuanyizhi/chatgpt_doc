@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <exception>
 #include <memory>
 
 #include "absl/memory/memory.h"
@@ -72,27 +73,25 @@ namespace {
 
 // 开机初始位姿: 读取参数 set_inital_pose_x/y/z/ox/oy/oz/ow.
 // 上层程序把上次保存的位置作为 launch 参数传入 (set_inital_pose_x:=... 等),
-// launch 再写成同名参数. 读取后写入启动轨迹的 initial_trajectory_pose
-// (relative_pose, 相对加载的 pbstream 地图轨迹).
-// 参数未声明 (launch 没传) 时不做任何注入, 返回 false.
-//
-// ROS 2 适配: 节点的参数不再是全局 "/" 命名空间, 而是挂在本节点上;
-// 这里为了保持与 ROS 1 相同的 "全局参数" 语义, 直接读写节点私有参数
-// (launch 文件里用 parameters 传入即可).
-bool LoadInitialPoseFromParams(::rclcpp::Node* node,
-                               TrajectoryOptions* trajectory_options) {
-  if (!node->has_parameter("set_inital_pose_x")) {
-    return false;  // launch 未声明这些参数, 不注入
-  }
+// 参数使用 map 坐标，由 Node 根据加载后的轨迹 ID 和基准位姿转换。
+absl::optional<::cartographer::transform::Rigid3d> LoadInitialPoseFromParams(
+    ::rclcpp::Node* node) {
+  if (!node->has_parameter("set_inital_pose_x") &&
+      !node->has_parameter("set_inital_pose_y") &&
+      !node->has_parameter("set_inital_pose_z") &&
+      !node->has_parameter("set_inital_pose_ox") &&
+      !node->has_parameter("set_inital_pose_oy") &&
+      !node->has_parameter("set_inital_pose_oz") &&
+      !node->has_parameter("set_inital_pose_ow")) return absl::nullopt;
   double x = 0., y = 0., z = 0.;
   double ox = 0., oy = 0., oz = 0., ow = 1.;
-  node->get_parameter("set_inital_pose_x", x);
-  node->get_parameter("set_inital_pose_y", y);
-  node->get_parameter("set_inital_pose_z", z);
-  node->get_parameter("set_inital_pose_ox", ox);
-  node->get_parameter("set_inital_pose_oy", oy);
-  node->get_parameter("set_inital_pose_oz", oz);
-  node->get_parameter("set_inital_pose_ow", ow);
+  node->get_parameter_or("set_inital_pose_x", x, x);
+  node->get_parameter_or("set_inital_pose_y", y, y);
+  node->get_parameter_or("set_inital_pose_z", z, z);
+  node->get_parameter_or("set_inital_pose_ox", ox, ox);
+  node->get_parameter_or("set_inital_pose_oy", oy, oy);
+  node->get_parameter_or("set_inital_pose_oz", oz, oz);
+  node->get_parameter_or("set_inital_pose_ow", ow, ow);
 
   geometry_msgs::msg::Pose init_pose;
   init_pose.position.x = x;
@@ -103,13 +102,9 @@ bool LoadInitialPoseFromParams(::rclcpp::Node* node,
   init_pose.orientation.z = oz;
   init_pose.orientation.w = ow;
 
-  *trajectory_options->trajectory_builder_options
-       .mutable_initial_trajectory_pose()
-       ->mutable_relative_pose() =
-      cartographer::transform::ToProto(cartographer_ros::ToRigid3d(init_pose));
   LOG(INFO) << "Initial pose from set_inital_pose_* params: (" << x << ", " << y
             << ", " << z << ")";
-  return true;
+  return ToRigid3d(init_pose);
 }
 
 void Run() {
@@ -160,25 +155,15 @@ void Run() {
     }
   }
 
-  // 使用默认topic 开始轨迹
+  // Cache the grid before starting, including for service-only startup.
+  if (global_map) node->SetGlobalMapForAllTrajectories(global_map);
+  node->SetTrajectoryOptions(trajectory_options);
   if (FLAGS_start_trajectory_with_default_topics) {
-    node->SetTrajectoryOptions(trajectory_options);
-    // 开机初始位姿 (仅加载了 pbstream 地图时有意义): 完全由 launch 参数
-    // set_inital_pose_* 提供 —— 上层程序 (web/导航) 把上次保存的位置
-    // 从 launch 传入. LoadState 之后 StartTrajectory 之前注入
-    // initial_trajectory_pose. 未声明这些参数时不注入, 走 cartographer
-    // 默认行为.
+    absl::optional<::cartographer::transform::Rigid3d> target;
     if (!FLAGS_load_state_filename.empty()) {
-      LoadInitialPoseFromParams(node.get(), &trajectory_options);
+      target = LoadInitialPoseFromParams(node.get());
     }
-    node->StartTrajectoryWithDefaultTopics(trajectory_options);
-  }
-
-  // 注入全局地图, 启用全局定位
-  // (每帧点云在全局地图上匹配打分, 分数高用全局定位, 低用局部定位;
-  //  保存到 node, 重定位新轨迹也会自动注入)
-  if (global_map != nullptr) {
-    node->SetGlobalMapForAllTrajectories(global_map);
+    node->StartTrajectoryWithDefaultTopics(trajectory_options, target);
   }
 
   ::rclcpp::spin(node);
@@ -226,7 +211,13 @@ int main(int argc, char** argv) {
   cartographer_ros::ScopedRosLogSink ros_log_sink;
 
   // 开始运行cartographer_ros
-  cartographer_ros::Run();
+  try {
+    cartographer_ros::Run();
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "Cartographer stopped: " << error.what();
+    ::rclcpp::shutdown();
+    return 1;
+  }
 
   // 结束ROS相关的线程, 网络等
   ::rclcpp::shutdown();

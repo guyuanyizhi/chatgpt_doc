@@ -132,7 +132,8 @@ void CeresScanMatcher2D::Match(const Eigen::Vector2d& target_translation,
   //   长走廊:   沿走廊方向约束弱 -> 最小特征值极小 -> 条件数巨大
   // 调用方根据条件数判断是否处于退化环境 (见 local_trajectory_builder_2d)
   if (degeneracy != nullptr) {
-    *degeneracy = ComputeDegeneracy(problem);
+    *degeneracy = summary->IsSolutionUsable() ? ComputeDegeneracy(problem)
+                                             : DegeneracyInfo{};
   }
 }
 
@@ -143,8 +144,10 @@ CeresScanMatcher2D::DegeneracyInfo CeresScanMatcher2D::ComputeDegeneracy(
 
   // 求稀疏雅可比（行 = 残差数，列 = 参数数 3）
   ceres::CRSMatrix jacobian;
-  problem.Evaluate(ceres::Problem::EvaluateOptions(), nullptr, nullptr,
-                   nullptr, &jacobian);
+  if (!problem.Evaluate(ceres::Problem::EvaluateOptions(), nullptr, nullptr,
+                        nullptr, &jacobian) || jacobian.num_rows <= 3) {
+    return info;
+  }
 
   // H = JᵀJ（3×3 稠密）。注意只统计前 3 列（xyθ）。
   //
@@ -174,6 +177,8 @@ CeresScanMatcher2D::DegeneracyInfo CeresScanMatcher2D::ComputeDegeneracy(
   //   H 的平移项单位是 m²、旋转项是 rad²，把两者混在一个 3×3 里求
   //   λmax/λmin 得到的是"单位差异"而不是"退化程度" —— 单位差异本身就有
   //   约 25 倍，非退化的房间也会被判成退化。
+  // A featureless scan provides no preferred corridor direction.
+  if (!H.allFinite() || H(0, 0) + H(1, 1) <= 1e-12) return info;
   const Eigen::Matrix2d H_xy = H.topLeftCorner<2, 2>();
   const Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> solver(H_xy);
   if (solver.info() != Eigen::Success) {

@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
-#include <limits>
+#include <stdexcept>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -32,6 +32,7 @@
 #include "absl/strings/str_cat.h"
 #include "cartographer/common/configuration_file_resolver.h"
 #include "cartographer/common/lua_parameter_dictionary.h"
+#include "cartographer/common/localization_guard.h"
 #include "cartographer/common/port.h"
 #include "cartographer/common/time.h"
 #include "cartographer/mapping/pose_graph_interface.h"
@@ -88,17 +89,16 @@ template <typename MessageType>
     ::rclcpp::Node::SharedPtr node_handle, Node* const node) {
   // ROS 2 中消息的时间戳来自 header.stamp, 这里保存上一条消息的时间戳,
   // 用于丢弃时间戳回退 (乱序) 的消息; 用 shared_ptr 让 lambda 可以修改它.
-  auto last_message_time = std::make_shared<::rclcpp::Time>(
-      std::numeric_limits<int64_t>::min(), RCL_ROS_TIME);
+  auto last_message_time = std::make_shared<carto::common::SensorTimeGuard>();
   return node_handle->create_subscription<MessageType>(
       topic, rclcpp::SensorDataQoS(),
       [node, handler, trajectory_id, topic, last_message_time](
           const typename MessageType::ConstSharedPtr msg) {
-        const ::rclcpp::Time current_message_time = msg->header.stamp;
-        if (current_message_time > *last_message_time) {
+        const auto& stamp = msg->header.stamp;
+        if (stamp.sec < 0 || stamp.nanosec >= 1000000000u) return;
+        if (last_message_time->Accept(int64_t{stamp.sec} * 1000000000 + stamp.nanosec)) {
           (node->*handler)(trajectory_id, topic, msg);
         }
-        *last_message_time = current_message_time;
       });
 }
 
@@ -963,7 +963,7 @@ void Node::HandleStartTrajectory(
   // 如果给定了一个初始位姿
   if (request->use_initial_pose) {
     const auto pose = ToRigid3d(request->initial_pose);
-    if (!pose.IsValid()) {
+    if (!pose.IsValid() || !pose.translation().allFinite()) {
       response->status.message =
           "Invalid pose argument. Orientation quaternion must be normalized.";
       LOG(ERROR) << response->status.message;
@@ -1058,12 +1058,6 @@ void Node::HandleStartTrajectory(
           response->trajectory_id,
           ::cartographer::transform::Rigid3d::Identity(),
           *global_initial_pose);
-      if (extrapolators_.count(response->trajectory_id) > 0) {
-        extrapolators_.at(response->trajectory_id)
-            .AddPose(::cartographer_ros::FromRos(
-                         ::builtin_interfaces::msg::Time()),
-                     ::cartographer::transform::Rigid3d::Identity());
-      }
       LOG(INFO) << "Initialized trajectory " << response->trajectory_id
                 << " at map pose " << *global_initial_pose;
     }
@@ -1071,12 +1065,30 @@ void Node::HandleStartTrajectory(
 }
 
 // 使用默认topic名字开始一条轨迹,也就是开始slam
-void Node::StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options) {
+void Node::StartTrajectoryWithDefaultTopics(
+    TrajectoryOptions options, absl::optional<Rigid3d> target) {
   absl::MutexLock lock(&mutex_);
-  // 检查TrajectoryOptions是否存在2d或者3d轨迹的配置信息
+  if (target) {
+    if (!target->IsValid() || !target->translation().allFinite()) {
+      throw std::invalid_argument("Invalid map-frame startup pose");
+    }
+    if (!map_trajectory_id_) {
+      throw std::runtime_error("No usable map trajectory for startup pose");
+    }
+    const auto time = FromRos(::builtin_interfaces::msg::Time());
+    const auto base = map_builder_bridge_->GetInterpolatedGlobalPose(
+        *map_trajectory_id_, time);
+    if (!base) throw std::runtime_error("Map trajectory has no pose nodes");
+    auto* initial = options.trajectory_builder_options.mutable_initial_trajectory_pose();
+    initial->set_to_trajectory_id(*map_trajectory_id_);
+    initial->set_timestamp(carto::common::ToUniversal(time));
+    *initial->mutable_relative_pose() =
+        carto::transform::ToProto(carto::common::RelativePose(*base, *target));
+  }
   CHECK(ValidateTrajectoryOptions(options));
-  // 添加一条轨迹
-  AddTrajectory(options);
+  const int id = AddTrajectory(options);
+  if (global_map_) map_builder_bridge_->SetGlobalMap(id, global_map_);
+  if (target) map_builder_bridge_->SetPose(id, Rigid3d::Identity(), *target);
 }
 
 // 缓存启动时的轨迹配置, 重定位时复用 (避免重新 LoadOptions)
@@ -1120,20 +1132,20 @@ void Node::SetGlobalMapForAllTrajectories(
 /**
  * @brief 纯定位模式下, 收到 /initialpose 时进行重定位
  *
- * 流程:
- *   1. 找到 FROZEN 的全局地图轨迹 (LoadState 加载的 pbstream) 作为基准,
- *      其 local frame 与 map 对齐 (local->global 约等于 Identity)
- *   2. 冻结(finish)当前活动轨迹, 释放传感器话题
- *   3. 关键: /initialpose 是 map 系下的绝对位姿, 而 InitialTrajectoryPose
- *      .relative_pose 是相对基准轨迹 local frame 的位姿, 两者含义不同!
- *      新轨迹初始 global pose = 基准轨迹 local->global * relative_pose
- *      所以要得到正确位置: relative_pose = local_to_global.inverse() * pose
- *      (对冻结地图轨迹 local->global≈Identity, relative_pose≈pose)
+ * 先校验 map 系位姿与地图轨迹，再替换活动轨迹。
+ * 以同一时刻的地图轨迹插值位姿为基准计算相对变换。
  *
  * @param[in] msg /initialpose 消息 (geometry_msgs/PoseWithCovarianceStamped)
  */
 void Node::HandleInitialPose(
     const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {
+  const auto pose = ToRigid3d(msg->pose.pose);
+  if (msg->header.frame_id != node_options_.map_frame ||
+      !pose.IsValid() || !pose.translation().allFinite()) {
+    LOG(ERROR) << "Ignoring invalid /initialpose; expected finite pose in "
+               << node_options_.map_frame << ", got frame " << msg->header.frame_id;
+    return;
+  }
   LOG(INFO) << "Received /initialpose at (" << msg->pose.pose.position.x << ", "
             << msg->pose.pose.position.y << ", " << msg->pose.pose.position.z
             << ")";
@@ -1170,8 +1182,6 @@ void Node::HandleInitialPose(
   }
 
   // Step: 1 短锁获取轨迹状态, 找到 FROZEN 的全局地图轨迹作为基准
-  // (LoadState 加载的 pbstream, 其 local frame 与 map 对齐,
-  //  保证 relative_pose 与 map 系位姿一致)
   int relative_to_trajectory_id = -1;
   {
     absl::MutexLock lock(&mutex_);
@@ -1193,14 +1203,6 @@ void Node::HandleInitialPose(
       }
     }
     // 没有冻结的地图轨迹时, 退而求其次用当前活动轨迹
-    if (relative_to_trajectory_id < 0) {
-      for (const auto& entry : trajectory_states) {
-        if (entry.second == TrajectoryState::ACTIVE) {
-          relative_to_trajectory_id = entry.first;
-          break;
-        }
-      }
-    }
   }  // 释放 mutex_, 避免与后台线程(持 pose_graph 锁)互相等待造成死锁
 
   if (relative_to_trajectory_id < 0) {
@@ -1213,12 +1215,6 @@ void Node::HandleInitialPose(
   // 在冻结现有轨迹之前完成位姿校验和基准轨迹节点检查。若基准轨迹没有
   // 位姿节点, 不能把 Identity 当 map pose；此时直接拒绝本次重定位, 保持
   // 现有活动轨迹继续运行。
-  const auto pose = ToRigid3d(msg->pose.pose);  // map 系绝对位姿
-  if (!pose.IsValid()) {
-    LOG(ERROR) << "Invalid initial pose: orientation quaternion must be "
-                  "normalized.";
-    return;
-  }
   const ::cartographer::common::Time initial_pose_time =
       ::cartographer_ros::FromRos(this->now());
   const auto base_pose_at_time =
@@ -1273,7 +1269,7 @@ void Node::HandleInitialPose(
   // 时间戳必须用 sim 时间 (this->now()):
   // /initialpose 的 msg->header.stamp 可能不是 sim 时间 (rostopic pub 的
   // now 是墙钟), 导致插值取到轨迹0最后一个节点, relative_pose 错误
-  const auto relative_pose = base_pose_at_time->inverse() * pose;
+  const auto relative_pose = carto::common::RelativePose(*base_pose_at_time, pose);
   LOG(INFO) << "base_pose_at_time: " << *base_pose_at_time
             << ", relative_pose: " << relative_pose;
 
@@ -1301,7 +1297,7 @@ void Node::HandleInitialPose(
   // 所以 SetPose 传 Identity (local 原点), 让第一帧匹配从 submap 原点起步,
   // 防止 extrapolator 预测漂移把第一帧带偏.
   // relocation_global_target: 用户点击位置的 map 系绝对位姿,
-  // 重定位期间全局搜索中心固定用它 (不受 submap 优化移动影响)
+  // 搜索中心从此处按局部预测的运动量更新
   // 给新轨迹注入全局栅格地图, 启用全局定位
   // (每帧点云在全局地图上匹配打分, 分数高用全局定位, 低用局部定位)
   if (global_map_ != nullptr) {
@@ -1311,13 +1307,8 @@ void Node::HandleInitialPose(
   // 反过来会清掉刚写入的初始搜索中心。
   map_builder_bridge_->SetPose(
       new_trajectory_id, ::cartographer::transform::Rigid3d::Identity(), pose);
-  // 同步注入 Node 层 extrapolator (发布 TF 用):
-  // 否则它从 identity 起步预测 tracking_to_local, 与 local builder 的
-  // 正确 local_pose 不一致, 导致发布的 map->odom TF 错误 (≈0), 表现为位置飘
-  if (extrapolators_.count(new_trajectory_id) > 0) {
-    extrapolators_.at(new_trajectory_id).AddPose(
-        initial_pose_time, ::cartographer::transform::Rigid3d::Identity());
-  }
+  // PublishLocalTrajectoryData initializes the TF extrapolator from the
+  // first SLAM result. A delayed scan may predate the reset callback.
   LOG(INFO) << "Started relocalization trajectory " << new_trajectory_id
             << " at map pose (" << msg->pose.pose.position.x << ", "
             << msg->pose.pose.position.y << ")";

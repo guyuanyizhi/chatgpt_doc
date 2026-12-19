@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+定位修复版的运行示例、上游差异、模拟结果与限制见 [LOCALIZATION.md](LOCALIZATION.md)。
+
 这是一个从 AGV ROS 2 Cartographer 工作空间中拆分出的 **2D-only** 版本，
 仅保留 2D SLAM、定位、重定位和相关 ROS 2 工具。3D SLAM、3D 轨迹构建器、
 3D 位姿图、3D 子图及相关配置均已移除。

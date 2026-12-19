@@ -45,7 +45,7 @@ Cartographer 2D 纯定位 (localization) - shunfeng bag (ROS 2 Foxy)
      lua 里 pure_location_mode=true 时节点自身也会订阅 /initialpose 做
      重定位; 这与独立的 relocalizer 节点功能重叠, 二选一即可, 同时跑会
      对同一个 /initialpose 各触发一次。
-  3. 所有节点启用 use_sim_time; /clock 由 bag 提供。
+  3. 回放默认使用 /clock。实车设置 play_bag:=false use_sim_time:=false。
   4. 长跑时建议设 ROS_DOMAIN_ID 隔离: 建图和重定位测试若同处默认域 0,
      测试脚本的 start_trajectory 可能落到正在建图的节点上, 多出幽灵轨迹,
      导致存出的 pbstream 不完整。例如建图用
@@ -60,6 +60,7 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -113,6 +114,10 @@ def generate_launch_description():
             'play_bag', default_value='true',
             description='是否由 launch 自动播放 bag (手动播包时设 false)'),
 
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='true',
+            description='回放使用 /clock，实车设为 false'),
+
         # 开机初始位姿默认值: 全 0 + ow=1 即 "从地图原点开始"
         DeclareLaunchArgument('set_inital_pose_x', default_value='0.0'),
         DeclareLaunchArgument('set_inital_pose_y', default_value='0.0'),
@@ -132,22 +137,23 @@ def generate_launch_description():
             name='cartographer_node',
             output='log',
             parameters=[{
-                'use_sim_time': True,
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
                 # 开机初始位姿 (AGV 定制): cartographer_node 启动时读取,
-                # 作为加载的 pbstream 地图轨迹的 relative_pose
-                'set_inital_pose_x': set_inital_pose_x,
-                'set_inital_pose_y': set_inital_pose_y,
-                'set_inital_pose_z': set_inital_pose_z,
-                'set_inital_pose_ox': set_inital_pose_ox,
-                'set_inital_pose_oy': set_inital_pose_oy,
-                'set_inital_pose_oz': set_inital_pose_oz,
-                'set_inital_pose_ow': set_inital_pose_ow,
+                # 按 map 系绝对位姿传入，节点根据 pbstream 轨迹换算
+                'set_inital_pose_x': ParameterValue(set_inital_pose_x, value_type=float),
+                'set_inital_pose_y': ParameterValue(set_inital_pose_y, value_type=float),
+                'set_inital_pose_z': ParameterValue(set_inital_pose_z, value_type=float),
+                'set_inital_pose_ox': ParameterValue(set_inital_pose_ox, value_type=float),
+                'set_inital_pose_oy': ParameterValue(set_inital_pose_oy, value_type=float),
+                'set_inital_pose_oz': ParameterValue(set_inital_pose_oz, value_type=float),
+                'set_inital_pose_ow': ParameterValue(set_inital_pose_ow, value_type=float),
             }],
             arguments=[
                 '-configuration_directory', configuration_directory,
                 '-configuration_basename', configuration_basename,
                 '-load_state_filename', load_state_filename,
-                '-global_map_pgm', global_map_pgm,
+                ['--global_map_pgm=', global_map_pgm],
                 ['--minloglevel=', minloglevel],
             ],
             remappings=[
