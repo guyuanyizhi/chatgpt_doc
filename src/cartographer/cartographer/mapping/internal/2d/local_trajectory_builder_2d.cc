@@ -15,7 +15,6 @@
  */
 
 #include "cartographer/mapping/internal/2d/local_trajectory_builder_2d.h"
-#include "cartographer/mapping/soft_pose_search.h"
 #include <sstream>
 #include <locale>
 
@@ -31,46 +30,6 @@
 
 namespace cartographer {
 namespace mapping {
-
-SoftPoseSearch::SoftPoseSearch(
-    const proto::LocalTrajectoryBuilderOptions2D& options,
-    std::shared_ptr<const ProbabilityGrid> grid, const transform::Rigid3d& click)
-    : matcher_(new LocalTrajectoryBuilder2D(options, {"preview"})), click_(click) {
-  matcher_->SetGlobalMap(std::move(grid));
-}
-
-SoftPoseSearch::~SoftPoseSearch() = default;
-
-absl::optional<transform::Rigid3d> SoftPoseSearch::Observe(
-    common::Time time, const transform::Rigid3d& local_pose,
-    const sensor::RangeData& range) {
-  if (!matcher_->global_map_ || !matcher_->options_.use_global_localization() ||
-      (last_ && time <= *last_)) return absl::nullopt;
-  if (last_ && common::ToSeconds(time - *last_) > .5)
-    matcher_->RegisterGlobalMatchFailure();
-  last_ = time;
-  const auto local = transform::Project2D(local_pose);
-  if (!anchor_) {
-    anchor_ = local;
-    matcher_->SetPose(transform::Rigid3d::Identity(), click_);
-  }
-  const auto motion = anchor_->inverse() * local;
-  const auto inverse = transform::Embed3D(local.inverse());
-  const auto cloud = sensor::AdaptiveVoxelFilter(
-      sensor::TransformPointCloud(range.returns, inverse.cast<float>()),
-      matcher_->options_.adaptive_voxel_filter_options());
-  if (cloud.empty()) {
-    matcher_->RegisterGlobalMatchFailure();
-    return absl::nullopt;
-  }
-  matcher_->laser_origin_ = (inverse * range.origin.cast<double>()).head<2>();
-  matcher_->last_accepted_pose_ = motion;
-  // No independent extrapolator or wheel estimate here. Degenerate matches
-  // fail closed through TryGlobalMatch's missing-odometry check.
-  const auto pose = matcher_->TryGlobalMatch(motion, click_, cloud);
-  if (!pose) return absl::nullopt;
-  return click_ * transform::Embed3D(*pose * local.inverse());
-}
 
 static auto* kLocalSlamLatencyMetric = metrics::Gauge::Null();
 static auto* kLocalSlamRealTimeRatio = metrics::Gauge::Null();

@@ -334,8 +334,6 @@ Node::Node(
   if (node_options_.pure_location_mode) {
     reset_status_ = this->create_publisher<::std_msgs::msg::String>(
         "localization/relocalization_status", 10);
-    wall_timers_.push_back(this->create_wall_timer(
-        std::chrono::milliseconds(100), [this]() { PollSoftPose(); }));
     using Mode = ::std_srvs::srv::SetBool;
     service_servers_.push_back(this->create_service<Mode>(
         "set_hard_relocalization",
@@ -347,10 +345,6 @@ Node::Node(
             response->success = false;
             response->message = "Requires frozen pbstream and PGM localization";
             return;
-          }
-          if (request->data && preview_) {
-            preview_.reset();
-            ReportReset("CANCELLED");
           }
           hard_relocalization_ = request->data;
           response->success = true;
@@ -494,7 +488,7 @@ void Node::PublishLocalTrajectoryData() {
   // 冻结轨迹也会发布 map->odom TF, 与活动定位轨迹的 TF 冲突,
   // 导致 tf 中 map->odom 在两个值间跳动, 表现为"重定位后位置飘"
   const auto trajectory_states = map_builder_bridge_->GetTrajectoryStates();
-  for (auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
+  for (const auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
     // entry.first 是轨迹 id, entry.second 是 LocalTrajectoryData
 
     // 只发布 ACTIVE 轨迹的 TF, 跳过 FROZEN / FINISHED / DELETED:
@@ -508,24 +502,6 @@ void Node::PublishLocalTrajectoryData() {
     }
 
     // 获取对应轨迹id的trajectory_data
-    // Change the publication snapshot only. TF, pose and matched cloud use
-    // the same transform. Never feed a visual transition into the pose graph.
-    if (entry.first == handoff_id_) {
-      auto& data = entry.second;
-      const auto stamp = data.local_slam_data->time;
-      if (!handoff_start_) handoff_start_ = stamp;
-      const double t = carto::common::ToSeconds(stamp - *handoff_start_) / .8;
-      if (t >= 1.) {
-        handoff_id_ = -1;
-        if (!preview_) ReportReset("HANDOFF_COMPLETE");
-      } else {
-        const double u = std::max(0., t);
-        const double remaining = 1. - u * u * (3. - 2. * u);
-        data.local_to_map = data.local_to_map * carto::transform::Embed3D(
-            carto::transform::Rigid2d(remaining * handoff_offset_.translation(),
-                remaining * handoff_offset_.rotation().angle()));
-      }
-    }
     const auto& trajectory_data = entry.second;
 
     // 获取对应轨迹id的extrapolator
@@ -540,6 +516,11 @@ void Node::PublishLocalTrajectoryData() {
         ::std_msgs::msg::String state;
         state.data = map_builder_bridge_->sensor_bridge(entry.first)->TrackingState();
         tracking_state_publisher_->publish(state);
+        if (entry.first == reset_id_ && state.data != reset_state_) {
+          ReportReset(state.data);
+          if (state.data == "TRACKING" || state.data == "HARD_LOCAL")
+            reset_id_ = -1;
+        }
         if (match_scores_publisher_->get_subscription_count() > 0) {
           ::std_msgs::msg::String metrics;
           metrics.data = map_builder_bridge_->sensor_bridge(entry.first)->MatchDiagnostics();
@@ -622,63 +603,89 @@ void Node::PublishLocalTrajectoryData() {
       return tracking_to_local_3d;
     }();
 
-    // 求得当前位姿在map下的坐标
-    const Rigid3d tracking_to_map =
-        trajectory_data.local_to_map * tracking_to_local;
+    const auto stamp = node_options_.use_pose_extrapolator
+        ? now : trajectory_data.local_slam_data->time;
+    if (reset_stamp_ && stamp <= *reset_stamp_) continue;
+    reset_stamp_.reset();
+    if (node_options_.pure_location_mode && trajectory_data.published_to_tracking) {
+      latest_published_to_tracking_ = *trajectory_data.published_to_tracking;
+      latest_transform_time_ = trajectory_data.local_slam_data->time;
+    }
+    PublishPoseAt(stamp, trajectory_data.trajectory_options,
+                  trajectory_data.local_to_map, tracking_to_local,
+                  trajectory_data.published_to_tracking.get());
+  }
+}
 
-    // 根据lua配置文件发布tf
-    if (trajectory_data.published_to_tracking != nullptr) {
-      if (node_options_.publish_to_tf) {
-        // 如果需要cartographer提供odom坐标系
-        // 则发布 map_frame -> odom -> published_frame 的tf
-        if (trajectory_data.trajectory_options.provide_odom_frame) {
-          std::vector<geometry_msgs::msg::TransformStamped> stamped_transforms;
+void Node::ReportReset(const std::string& status) {
+  reset_state_ = status;
+  ::std_msgs::msg::String msg;
+  msg.data = status;
+  reset_status_->publish(msg);
+}
 
-          // map_frame -> odom
-          stamped_transform.header.frame_id = node_options_.map_frame;
-          stamped_transform.child_frame_id =
-              trajectory_data.trajectory_options.odom_frame;
-          // 将local坐标系作为odom坐标系
-          stamped_transform.transform =
-              ToGeometryMsgTransform(trajectory_data.local_to_map);
-          stamped_transforms.push_back(stamped_transform);
+void Node::PublishPoseAt(const carto::common::Time stamp,
+                         const TrajectoryOptions& options,
+                         const Rigid3d& local_to_map,
+                         const Rigid3d& tracking_to_local,
+                         const Rigid3d* published_to_tracking) {
+  geometry_msgs::msg::TransformStamped stamped_transform;
+  stamped_transform.header.stamp = ToRos(stamp);
+  // 求得当前位姿在map下的坐标
+  const Rigid3d tracking_to_map =
+      local_to_map * tracking_to_local;
 
-          // odom -> published_frame
-          stamped_transform.header.frame_id =
-              trajectory_data.trajectory_options.odom_frame;
-          stamped_transform.child_frame_id =
-              trajectory_data.trajectory_options.published_frame;
-          // published_to_tracking 是局部坐标系下的位姿
-          stamped_transform.transform = ToGeometryMsgTransform(
-              tracking_to_local * (*trajectory_data.published_to_tracking));
-          stamped_transforms.push_back(stamped_transform);
+  // 根据lua配置文件发布tf
+  if (published_to_tracking != nullptr) {
+    if (node_options_.publish_to_tf) {
+      // 如果需要cartographer提供odom坐标系
+      // 则发布 map_frame -> odom -> published_frame 的tf
+      if (options.provide_odom_frame) {
+        std::vector<geometry_msgs::msg::TransformStamped> stamped_transforms;
 
-          // 发布 map_frame -> odom -> published_frame 的tf
-          tf_broadcaster_->sendTransform(stamped_transforms);
-        }
-        // 不需要cartographer提供odom坐标系, 则发布 map_frame ->
-        // published_frame 的tf
-        else {
-          stamped_transform.header.frame_id = node_options_.map_frame;
-          stamped_transform.child_frame_id =
-              trajectory_data.trajectory_options.published_frame;
-          stamped_transform.transform = ToGeometryMsgTransform(
-              tracking_to_map * (*trajectory_data.published_to_tracking));
-          // 发布 map_frame -> published_frame 的tf
-          tf_broadcaster_->sendTransform(stamped_transform);
-        }
+        // map_frame -> odom
+        stamped_transform.header.frame_id = node_options_.map_frame;
+        stamped_transform.child_frame_id =
+            options.odom_frame;
+        // 将local坐标系作为odom坐标系
+        stamped_transform.transform =
+            ToGeometryMsgTransform(local_to_map);
+        stamped_transforms.push_back(stamped_transform);
+
+        // odom -> published_frame
+        stamped_transform.header.frame_id =
+            options.odom_frame;
+        stamped_transform.child_frame_id =
+            options.published_frame;
+        // published_to_tracking 是局部坐标系下的位姿
+        stamped_transform.transform = ToGeometryMsgTransform(
+            tracking_to_local * (*published_to_tracking));
+        stamped_transforms.push_back(stamped_transform);
+
+        // 发布 map_frame -> odom -> published_frame 的tf
+        tf_broadcaster_->sendTransform(stamped_transforms);
       }
-
-      // publish_tracked_pose 默认为false, 默认不发布
-      // 如果设置为true, 就发布一个在tracking_frame处的pose
-      if (node_options_.publish_tracked_pose) {
-        ::geometry_msgs::msg::PoseStamped pose_msg;
-        pose_msg.header.frame_id = node_options_.map_frame;
-        pose_msg.header.stamp = stamped_transform.header.stamp;
-        pose_msg.pose = ToGeometryMsgPose(tracking_to_map);
-        tracked_pose_publisher_->publish(pose_msg);
+      // 不需要cartographer提供odom坐标系, 则发布 map_frame ->
+      // published_frame 的tf
+      else {
+        stamped_transform.header.frame_id = node_options_.map_frame;
+        stamped_transform.child_frame_id =
+            options.published_frame;
+        stamped_transform.transform = ToGeometryMsgTransform(
+            tracking_to_map * (*published_to_tracking));
+        // 发布 map_frame -> published_frame 的tf
+        tf_broadcaster_->sendTransform(stamped_transform);
       }
     }
+  }
+  // publish_tracked_pose 默认为false, 默认不发布
+  // 如果设置为true, 就发布一个在tracking_frame处的pose
+  if (node_options_.publish_tracked_pose) {
+    ::geometry_msgs::msg::PoseStamped pose_msg;
+    pose_msg.header.frame_id = node_options_.map_frame;
+    pose_msg.header.stamp = stamped_transform.header.stamp;
+    pose_msg.pose = ToGeometryMsgPose(tracking_to_map);
+    tracked_pose_publisher_->publish(pose_msg);
   }
 }
 
@@ -1222,155 +1229,20 @@ void Node::HandleInitialPose(
       !pose.IsValid() || !pose.translation().allFinite()) {
     LOG(ERROR) << "Ignoring invalid /initialpose; expected finite pose in "
                << node_options_.map_frame << ", got frame " << msg->header.frame_id;
+    ReportReset("RESET_FAILED");
     return;
   }
   LOG(INFO) << "Received /initialpose at (" << msg->pose.pose.position.x << ", "
             << msg->pose.pose.position.y << ", " << msg->pose.pose.position.z
             << ")";
 
-  preview_.reset();
-  if (hard_relocalization_) {
-    CommitReset(pose, pose);
-    return;
-  }
-  const auto& options = trajectory_options_.trajectory_builder_options
-                            .trajectory_builder_2d_options();
-  if (!global_map_ || !options.use_global_localization() || !map_trajectory_id_) {
+  if (!ValidateTrajectoryOptions(trajectory_options_) ||
+      (!hard_relocalization_ && (!global_map_ ||
+       !trajectory_options_.trajectory_builder_options
+            .trajectory_builder_2d_options().use_global_localization()))) {
     ReportReset("NO_REFERENCE");
     return;
   }
-  preview_id_ = -1;
-  preview_stamp_.reset();
-  preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-  preview_ = std::make_shared<Preview>(options, global_map_,
-      carto::transform::Embed3D(carto::transform::Project2D(pose)));
-  ReportReset("SEARCHING");
-}
-
-void Node::ReportReset(const std::string& status) {
-  ::std_msgs::msg::String msg;
-  msg.data = status;
-  reset_status_->publish(msg);
-  LOG(INFO) << "Relocalization: " << status;
-}
-
-void Node::PollSoftPose() {
-  // Default mutually exclusive ROS callbacks own request state. The worker
-  // captures only an isolated matcher and a read-only scan snapshot.
-  if (preview_ && std::chrono::steady_clock::now() >= preview_deadline_) {
-    preview_.reset();
-    ReportReset("TIMEOUT");
-  }
-  PoseResult result;
-  if (preview_result_.valid()) {
-    if (preview_result_.wait_for(std::chrono::seconds(0)) !=
-        std::future_status::ready) return;
-    auto owner = std::move(running_preview_);
-    try {
-      auto value = preview_result_.get();
-      if (owner == preview_) result = value;
-    } catch (const std::exception& error) {
-      LOG(ERROR) << error.what();
-      if (owner == preview_) {
-        preview_.reset();
-        ReportReset("SEARCH_FAILED");
-      }
-    }
-  }
-  if (!preview_) return;
-  std::shared_ptr<const MapBuilderBridge::LocalTrajectoryData::LocalSlamData> scan;
-  Rigid3d old_pose = Rigid3d::Identity();
-  {
-    absl::MutexLock lock(&mutex_);
-    const auto states = map_builder_bridge_->GetTrajectoryStates();
-    for (const auto& entry : map_builder_bridge_->GetLocalTrajectoryData()) {
-      const auto state = states.find(entry.first);
-      if (state == states.end() || state->second != TrajectoryState::ACTIVE) continue;
-      if (scan || (preview_id_ >= 0 && preview_id_ != entry.first)) {
-        preview_.reset();
-        ReportReset("TRAJECTORY_CHANGED");
-        return;
-      }
-      preview_id_ = entry.first;
-      scan = entry.second.local_slam_data;
-      old_pose = entry.second.local_to_map * scan->local_pose;
-    }
-  }
-  if (!scan) return;
-  const double age = carto::common::ToSeconds(FromRos(this->now()) - scan->time);
-  if (age < -.1 || age > .5 || (preview_stamp_ &&
-      carto::common::ToSeconds(scan->time - *preview_stamp_) > .5)) {
-    if (result || preview_stamp_) {
-      preview_.reset();
-      ReportReset("STALE_SCAN");
-    }
-    return;
-  }
-  if (preview_stamp_ && scan->time < *preview_stamp_) {
-    preview_.reset();
-    ReportReset("STALE_SCAN");
-    return;
-  }
-  if (result) {
-    preview_.reset();
-    const auto target = *result * carto::transform::Embed3D(
-        carto::transform::Project2D(scan->local_pose));
-    if (target.IsValid() && target.translation().allFinite())
-      CommitReset(target, old_pose);
-    else ReportReset("INVALID_TARGET");
-    return;
-  }
-  if (preview_stamp_ && scan->time <= *preview_stamp_) return;
-  preview_stamp_ = scan->time;
-  running_preview_ = preview_;
-  try {
-    preview_result_ = std::async(std::launch::async, [search = preview_, scan]() {
-      return search->Observe(scan->time, scan->local_pose, scan->range_data_in_local);
-    });
-  } catch (const std::exception& error) {
-    LOG(ERROR) << error.what();
-    running_preview_.reset();
-    preview_.reset();
-    ReportReset("SEARCH_FAILED");
-  }
-}
-
-void Node::CommitReset(const Rigid3d& pose, const Rigid3d& old_pose) {
-  if (!ValidateTrajectoryOptions(trajectory_options_)) {
-    ReportReset("INVALID_OPTIONS");
-    return;
-  }
-  // Step: 0 删除所有已结束的轨迹 (上一轮残留 + 本轮即将 Finish 的),
-  // 只保留 FROZEN 基准轨迹 (全局地图) 和本轮新建的活动轨迹.
-  // 时序 (防崩溃, 实测快速多次重定位零崩溃):
-  //   1. RunFinalOptimization: 同步等旧轨迹所有后台计算完成 (排空 work item)
-  //   2. DeleteTrajectory: 标记 SCHEDULED -> 后台置 WAIT -> HandleWorkQueue
-  //      里 TrimSubmap 清理 (不在删除后立即优化, 删除中途优化会遍历被删
-  //      数据 -> map::at 崩溃)
-  //   3. ComputeConstraint 已加保护: 跳过已删/删除中轨迹的约束计算,
-  //      新轨迹 AddNode 不会引用已删 submap
-  {
-    std::vector<int> finished_trajectory_ids;
-    {
-      absl::MutexLock lock(&mutex_);
-      const auto trajectory_states = map_builder_bridge_->GetTrajectoryStates();
-      for (const auto& entry : trajectory_states) {
-        if (entry.second == TrajectoryState::FINISHED &&
-            (!map_trajectory_id_.has_value() ||
-             entry.first != *map_trajectory_id_)) {
-          finished_trajectory_ids.push_back(entry.first);
-        }
-      }
-    }
-    if (!finished_trajectory_ids.empty()) {
-      map_builder_bridge_->RunFinalOptimization();
-      for (const int trajectory_id : finished_trajectory_ids) {
-        map_builder_bridge_->DeleteTrajectory(trajectory_id);
-        LOG(INFO) << "Deleted previous trajectory " << trajectory_id;
-      }
-    }
-  }
-
   // Step: 1 短锁获取轨迹状态, 找到 FROZEN 的全局地图轨迹作为基准
   int relative_to_trajectory_id = -1;
   {
@@ -1418,11 +1290,56 @@ void Node::CommitReset(const Rigid3d& pose, const Rigid3d& old_pose) {
     return;
   }
 
-  if (hard_relocalization_) {
-    ::std_msgs::msg::String state;
-    state.data = "HARD_INITIALIZING";
-    tracking_state_publisher_->publish(state);
+  // Publish the requested map pose before draining the old graph. The new
+  // trajectory uses exactly this map origin. Only subsequent correction
+  // depends on laser evidence. Never invent a missing tracking extrinsic.
+  const auto stamp = FromRos(this->now());
+  const auto age = latest_transform_time_
+      ? carto::common::ToSeconds(stamp - *latest_transform_time_) : 1.;
+  const auto identity = Rigid3d::Identity();
+  const auto* extrinsic = trajectory_options_.published_frame ==
+      trajectory_options_.tracking_frame ? &identity :
+      (latest_published_to_tracking_ && age >= 0. && age <= .5
+          ? &*latest_published_to_tracking_ : nullptr);
+  PublishPoseAt(stamp, trajectory_options_, pose, identity, extrinsic);
+  reset_stamp_ = stamp;
+  reset_id_ = -1;
+  ReportReset(hard_relocalization_ ? "HARD_RESET" : "SEARCHING");
+  ::std_msgs::msg::String state;
+  state.data = hard_relocalization_ ? "HARD_INITIALIZING" : "INITIALIZING";
+  tracking_state_publisher_->publish(state);
+
+  // 清理之前已结束的轨迹,
+  // 只保留 FROZEN 基准轨迹 (全局地图) 和本轮新建的活动轨迹.
+  // 时序 (防崩溃, 实测快速多次重定位零崩溃):
+  //   1. RunFinalOptimization: 同步等旧轨迹所有后台计算完成 (排空 work item)
+  //   2. DeleteTrajectory: 标记 SCHEDULED -> 后台置 WAIT -> HandleWorkQueue
+  //      里 TrimSubmap 清理 (不在删除后立即优化, 删除中途优化会遍历被删
+  //      数据 -> map::at 崩溃)
+  //   3. ComputeConstraint 已加保护: 跳过已删/删除中轨迹的约束计算,
+  //      新轨迹 AddNode 不会引用已删 submap
+  {
+    std::vector<int> finished_trajectory_ids;
+    {
+      absl::MutexLock lock(&mutex_);
+      const auto trajectory_states = map_builder_bridge_->GetTrajectoryStates();
+      for (const auto& entry : trajectory_states) {
+        if (entry.second == TrajectoryState::FINISHED &&
+            (!map_trajectory_id_.has_value() ||
+             entry.first != *map_trajectory_id_)) {
+          finished_trajectory_ids.push_back(entry.first);
+        }
+      }
+    }
+    if (!finished_trajectory_ids.empty()) {
+      map_builder_bridge_->RunFinalOptimization();
+      for (const int trajectory_id : finished_trajectory_ids) {
+        map_builder_bridge_->DeleteTrajectory(trajectory_id);
+        LOG(INFO) << "Deleted previous trajectory " << trajectory_id;
+      }
+    }
   }
+
   // Step: 2 结束当前活动轨迹 (停止它接收传感器数据, 释放话题),
   // 并立即删除 (本轮 Finish 的旧轨迹不留).
   {
@@ -1492,6 +1409,7 @@ void Node::CommitReset(const Rigid3d& pose, const Rigid3d& old_pose) {
     return;
   }
   const int new_trajectory_id = AddTrajectory(trajectory_options);
+  reset_id_ = new_trajectory_id;
   // SetPose: 新轨迹的 local frame 起点就是第一个 submap 原点,
   // initial_trajectory_pose 已把 submap global pose 放在用户指定位置,
   // 所以 SetPose 传 Identity (local 原点), 让第一帧匹配从 submap 原点起步,
@@ -1511,20 +1429,11 @@ void Node::CommitReset(const Rigid3d& pose, const Rigid3d& old_pose) {
       new_trajectory_id, ::cartographer::transform::Rigid3d::Identity(), pose);
   // PublishLocalTrajectoryData initializes the TF extrapolator from the
   // first SLAM result. A delayed scan may predate the reset callback.
-  handoff_id_ = -1;
-  handoff_start_.reset();
-  handoff_offset_ = carto::transform::Project2D(pose).inverse() *
-                    carto::transform::Project2D(old_pose);
-  // Do not interpolate through walls on a deliberate cross-map reset.
-  if (!hard_relocalization_ && handoff_offset_.translation().norm() <= .35 &&
-      std::abs(handoff_offset_.rotation().angle()) <= .52) {
-    handoff_id_ = new_trajectory_id;
-    ReportReset("BLENDING");
-  } else {
-    ReportReset(hard_relocalization_ ? "HARD_RESET" : "DIRECT_RESET");
-  }
-  LOG(INFO) << "reference=" << relative_to_trajectory_id
-            << " active=" << new_trajectory_id << " map pose " << pose;
+  LOG(INFO) << (hard_relocalization_ ? "HARD" : "SOFT")
+            << " reference=" << relative_to_trajectory_id
+            << " active=" << new_trajectory_id
+            << " at map pose (" << msg->pose.pose.position.x << ", "
+            << msg->pose.pose.position.y << ")";
 }
 
 // 周期性保存当前 map 系位姿到 last_pose_file, 供下次开机恢复位置.

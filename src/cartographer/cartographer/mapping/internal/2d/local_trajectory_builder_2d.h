@@ -47,7 +47,6 @@ namespace mapping {
 // without loop closure.
 // TODO(gaschler): Add test for this class similar to the 3D test.
 class LocalTrajectoryBuilder2D {
-  friend class SoftPoseSearch;
  public:
   // 将点云插入到地图后的result
   struct InsertionResult {
