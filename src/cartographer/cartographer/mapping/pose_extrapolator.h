@@ -58,8 +58,17 @@ class PoseExtrapolator : public PoseExtrapolatorInterface {
 
   void AddPose(common::Time time, const transform::Rigid3d& pose) override;
 
-  // A map correction is not physical motion. Retain the IMU and odometry
-  // history, but start pose-derived velocities from a new baseline.
+  // Only use recent, time-ordered wheel samples for corridor constraints.
+  bool HasFreshOdometry(common::Time time) const {
+    if (odometry_data_.size() < 2 || !linear_velocity_from_odometry_.allFinite())
+      return false;
+    const double age = common::ToSeconds(time - odometry_data_.back().time);
+    const double span = common::ToSeconds(odometry_data_.back().time -
+                                         odometry_data_.front().time);
+    return age >= 0. && age <= .25 && span > 0. && span <= .5;
+  }
+
+  // Reset pose-derived velocity after a map correction.
   void AddRelocalizedPose(common::Time time, const transform::Rigid3d& pose);
   void AddImuData(const sensor::ImuData& imu_data) override;
   void AddOdometryData(const sensor::OdometryData& odometry_data) override;

@@ -7,7 +7,7 @@ import math
 import time
 
 from geometry_msgs.msg import PoseWithCovarianceStamped
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, OccupancyGrid
 import numpy as np
 import rclpy
 from rclpy.clock import Clock, ClockType
@@ -18,7 +18,8 @@ from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 
-from .core import Grid, Guard, RecoveryInterlock, close
+from .core import transform as transform_point
+from .core import Grid, Guard, RecoveryInterlock, close, Audit, RollingGrid
 
 
 def planar(t):
@@ -41,6 +42,14 @@ class Monitor(Node):
         self.buf = Buffer()
         self.listener = TransformListener(self.buf, self)
         self.guard = Guard()
+        self.audit_job = None
+        self.audit = Audit()
+        self.next_audit = 0.0
+        self.odom_frame = self.declare_parameter("odom_frame", "odom").value
+        self.rolling = RollingGrid()
+        self.local_grid = self.create_publisher(
+            OccupancyGrid, "localization/short_term_map", 1
+        )
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.future = self.still_since = None
         self.scans = deque(maxlen=100)
@@ -72,8 +81,10 @@ class Monitor(Node):
         if msg.header.frame_id == self.frame:
             self.invalidate()
             self.guard = Guard()
+            self.audit = Audit()
             self.next_search = time.monotonic() + 10
             self.scans.clear()
+            self.rolling = RollingGrid()
 
     def scan(self, msg):
         ns = stamp(msg)
@@ -136,14 +147,13 @@ class Monitor(Node):
         laser = self.buf.lookup_transform(
             self.tracking, msg.header.frame_id, t
         ).transform
-        pose = planar(self.buf.lookup_transform(self.frame, self.tracking, t).transform)
         r = np.asarray(msg.ranges)
         keep = np.flatnonzero(
             np.isfinite(r)
             & (r > max(msg.range_min, 0.15))
             & (r < min(12.0, msg.range_max))
         )
-        if len(keep) < 60 or not np.isfinite(pose).all():
+        if len(keep) < 1:
             return None
         keep = keep[np.linspace(0, len(keep) - 1, min(240, len(keep)), dtype=int)]
         angles = msg.angle_min + msg.angle_increment * keep
@@ -159,7 +169,59 @@ class Monitor(Node):
         points = points @ matrix.T + planar(laser)[:2]
         if not np.isfinite(points).all() or np.linalg.norm(points, axis=1).max() > 15:
             return None
-        return points, self.grid.score(points, pose)
+        origin = planar(laser)[:2]
+        # Local perception only needs the odom transform, even if map TF is absent.
+        try:
+            odom = planar(
+                self.buf.lookup_transform(self.odom_frame, self.tracking, t).transform
+            )
+            if np.isfinite(odom).all() and (
+                self.rolling.stamp is None or stamp(msg) * 1e-9 > self.rolling.stamp
+            ):
+                self.publish_local(
+                    msg, transform_point(origin, odom), transform_point(points, odom)
+                )
+        except TransformException:
+            pass
+        if len(keep) < 60:
+            return None
+        pose = planar(self.buf.lookup_transform(self.frame, self.tracking, t).transform)
+        if not np.isfinite(pose).all():
+            return None
+        return points, self.grid.score(points, pose, origin), pose, origin
+
+    def publish_local(self, msg, origin, hits):
+        grid = self.rolling
+        grid.update(stamp(msg) * 1e-9, origin, hits)
+        out = OccupancyGrid()
+        out.header.frame_id = self.odom_frame
+        out.header.stamp = msg.header.stamp
+        out.info.width = out.info.height = grid.size
+        out.info.resolution = grid.r
+        out.info.origin.orientation.w = 1.0
+        out.info.origin.position.x, out.info.origin.position.y = map(
+            float, grid.corner * grid.r
+        )
+        out.data = grid.data.ravel().tolist()
+        self.local_grid.publish(out)
+
+    def tracking_audit(self, now, points, pose, origin):
+        if self.audit_job is not None and self.audit_job.done():
+            job, self.audit_job = self.audit_job, None
+            if self.audit_owner is self.audit and now - self.audit_start <= 2.0:
+                try:
+                    result = job.result()
+                except Exception as error:
+                    self.get_logger().error(str(error))
+                    result = None
+                self.audit.check(now, self.audit_pose, result)
+        if self.audit_job is None and now >= self.next_audit:
+            self.audit_owner = self.audit
+            self.audit_start = now
+            self.audit_pose = pose.copy()
+            self.audit_job = self.pool.submit(self.grid.search, points, origin)
+            self.next_audit = now + 1.5
+        return self.audit.status(now)
 
     def report(self, state, **data):
         self.status.publish(String(data=state))
@@ -178,6 +240,7 @@ class Monitor(Node):
         if now - self.started > 0.8 and self.interlock.expired(now):
             self.invalidate()
             self.guard = Guard()
+            self.audit = Audit()
             self.report("LOST", reason="scan_or_tf_timeout")
         # A new scan often arrives before its TF. Keep newer scans queued
         # while selecting the newest frame for which both transforms exist.
@@ -196,11 +259,16 @@ class Monitor(Node):
         if observation is None:
             self.invalidate()
             self.guard = Guard()
+            self.audit = Audit()
             self.report("DEGRADED", reason="invalid_scan")
             return
-        points, score = observation
+        points, score, current_pose, origin = observation
         state = self.guard.update(score)
-        self.interlock.observe(now, self.guard.good)
+        if state == "TRACKING":
+            state = self.tracking_audit(now, points, current_pose, origin)
+        elif state in ("LOST", "DEGRADED"):
+            self.audit = Audit()
+        self.interlock.observe(now, self.guard.good if state == "TRACKING" else 0)
         data = dict(score=score, stationary=self.stationary(now))
         if state != "LOST" or not data["stationary"]:
             self.invalidate()
@@ -218,7 +286,7 @@ class Monitor(Node):
             if result is not None:
                 pose, quality, margin = result
                 data.update(candidate_score=quality, margin=margin)
-                if self.grid.score(points, pose) < 0.65:
+                if self.grid.score(points, pose, origin) < 0.65:
                     result = None
             if self.guard.verify(result):
                 message = PoseWithCovarianceStamped()
@@ -249,7 +317,7 @@ class Monitor(Node):
         if self.future is None and now >= self.next_search:
             self.job_epoch = self.epoch
             self.submitted = now
-            self.future = self.pool.submit(self.grid.search, points)
+            self.future = self.pool.submit(self.grid.search, points, origin)
             self.next_search = now + 1.0
         self.report(
             (

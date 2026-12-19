@@ -21,6 +21,7 @@
 #include <memory>
 
 #include "cartographer/common/time.h"
+#include "cartographer/mapping/internal/2d/localization_checks.h"
 #include "cartographer/mapping/2d/probability_grid.h"
 #include "cartographer/mapping/2d/submap_2d.h"
 #include "cartographer/mapping/internal/2d/scan_matching/ceres_scan_matcher_2d.h"
@@ -188,6 +189,8 @@ class LocalTrajectoryBuilder2D {
   // 分数 >= 该值且 MatchScore.valid 时才进入稳定确认流程.
   double global_max_score_ = 0.25;
   // 全局匹配是否已激活 (分数超过阈值后持续用全局匹配维持位置)
+  std::shared_ptr<const localization_checks::AliasIndex> alias_index_;
+  Eigen::Vector2d laser_origin_ = Eigen::Vector2d::Zero();
   bool is_global_match_ = false;
   absl::optional<common::Time> last_matching_time_;
   // 最近一次全局匹配得分 (供日志/调试)

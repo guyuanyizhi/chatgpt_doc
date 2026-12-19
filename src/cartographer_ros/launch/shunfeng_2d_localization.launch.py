@@ -128,7 +128,7 @@ def generate_launch_description():
         DeclareLaunchArgument('set_inital_pose_ow', default_value='1.0'),
 
         DeclareLaunchArgument('guard', default_value='false',
-                              description='开启独立激光定位检查与停车候选搜索'),
+                              description='开启短期局部图、跟踪歧义检查与停车候选搜索'),
         DeclareLaunchArgument('auto_reset', default_value='false',
                               description='允许通过验证的停车候选触发 /initialpose'),
         Node(

@@ -125,3 +125,56 @@ def test_loss_hysteresis():
     assert g.update(0.85) == "VERIFYING"
     assert g.update(0.85) == "VERIFYING"
     assert g.update(0.85) == "TRACKING"
+
+
+def test_audit_high_score_wrong_room():
+    from carto_guard.core import Audit
+
+    a = room()
+    twin = np.hstack((a, a))
+    grid = Grid(twin, ~twin, 0.05, [0, 0])
+    pose = np.array([4.2, 3.55, 1.13])
+    wrong = pose + [10, 0, 0]
+    audit = Audit()
+    assert audit.status(0) == "VERIFYING"
+    for i in range(3):
+        pts = scan(a, pose, i)
+        assert grid.score(pts, wrong) > 0.90
+        audit.check(i, wrong, grid.search(pts))
+        assert audit.status(i) == "AMBIGUOUS"
+    audit.check(4, pose, (pose, 0.9, 0.25))
+    assert audit.status(4) == "TRACKING"
+    assert audit.status(8) == "VERIFYING"
+    audit.check(9, wrong, (pose, 0.9, 0.25))
+    assert audit.status(9) == "AMBIGUOUS"
+
+
+def test_crossing_and_offset():
+    occ = np.zeros((100, 240), bool)
+    occ[:, 210] = True
+    p = np.array([0.525, 2.525, 0])
+    points = np.column_stack((np.full(120, 10.0), np.linspace(-1.0, 1.0, 120)))
+    assert Grid(occ.copy(), ~occ, 0.05, [0, 0]).score(points, p) > 0.99
+    for x in (105, 110):
+        b = occ.copy()
+        b[:, x] = True
+        grid = Grid(b, ~b, 0.05, [0, 0])
+        assert grid.score(points, p) == 0.0
+        assert grid.score(points, p, [5.4, 0]) > 0.99
+
+
+def test_rolling_grid_without_global_pose():
+    from carto_guard.core import RollingGrid
+
+    grid = RollingGrid(80, 0.1, 5.0)
+    origin = np.array([0.0, 0.0])
+    grid.update(1.0, origin, np.array([[1.05, 0.05], [0.05, 1.05]]))
+    assert grid.data[40, 50] == 100 and grid.data[50, 40] == 100
+    # Robot advances, new unobstructed ray clears the removed obstacle.
+    grid.update(2.0, np.array([0.21, 0.0]), np.array([[2.05, 0.05]]))
+    assert grid.data[40, 48] == 0 and grid.data[40, 58] == 100
+    assert grid.data[50, 38] == 100
+    grid.update(6.5, np.array([0.21, 0.0]), np.empty((0, 2)))
+    assert grid.data[50, 38] == -1 and grid.data[40, 58] == 100
+    grid.update(7.0, np.array([20.0, 0.0]), np.empty((0, 2)))
+    assert (grid.data == -1).all()

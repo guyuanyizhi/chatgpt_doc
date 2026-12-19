@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
   auto options = CreateLocalTrajectoryBuilderOptions2D(dict.get());
   options.set_use_imu_data(false);
   options.set_use_global_localization(true);
+  options.set_use_long_corridor_handling(true);
   options.set_global_max_score(.25);
   options.set_log_match_source(false);
   options.mutable_motion_filter_options()->set_max_time_seconds(.01);
@@ -41,6 +42,14 @@ int main(int argc, char** argv) {
   for (int x = 0; x < 240; ++x)
     for (int y = 0; y < 240; ++y)
       if (!grid->IsKnown({x,y})) grid->SetProbability({x,y}, .1f);
+  using namespace localization_checks;
+  // Thin wall between a laser and a distant return. Offset ray is clear.
+  ProbabilityGrid wall(limits,&tables);
+  for (int y=0; y<240; ++y) wall.SetProbability({y,115},.9f);
+  if (!Blocked(wall, {-5.,0.}, {5.,0.}) || !Blocked(wall, {5.,2.}, {-5.,-1.}) ||
+      Blocked(wall,{.6,0.},{5.,0.}))
+    throw std::runtime_error("Thin wall traversal failed");
+
   const auto original = grid->ToProto().SerializeAsString();
   const auto id = transform::Rigid3d::Identity();
   int tick = 0;
@@ -104,6 +113,59 @@ int main(int argc, char** argv) {
     if (feed(stationary, true)) ++writes;
   }
   if (writes != 1) throw std::runtime_error("Stationary motion filter bypassed");
+  MapLimits twin_limits(.05, Eigen::Vector2d(16.,6.), CellLimits(240,440));
+  auto twin = std::make_shared<ProbabilityGrid>(twin_limits,&tables);
+  for (const auto& hit : good) {
+    for (float dx : {0.f,10.f}) {
+      const Eigen::Vector2f xy = hit.position.head<2>() + Eigen::Vector2f(dx,0);
+      twin->SetProbability(twin_limits.GetCellIndex(xy),.9f);
+    }
+  }
+  for (int x=0;x<240;++x)
+    for (int y=0;y<440;++y)
+      if (!twin->IsKnown({x,y})) twin->SetProbability({x,y},.1f);
+  LocalTrajectoryBuilder2D repeated(options, {"scan"});
+  repeated.SetGlobalMap(twin);
+  repeated.SetPose(id,id);
+  for (int i=0;i<12;++i)
+    if (feed(repeated,true)) throw std::runtime_error("Ambiguous copy accepted");
+
+  // Two straight parallel walls. Estimate the actual weak eigenvector with
+  // Ceres rather than providing the direction to the projection test.
+  ProbabilityGrid corridor(limits, &tables);
+  for (int x = 0; x < 240; ++x)
+    for (int y = 0; y < 240; ++y)
+      corridor.SetProbability({x,y}, (x == 90 || x == 149) ? .9f : .1f);
+  sensor::PointCloud walls;
+  for (int i = -80; i <= 80; ++i)
+    for (float y : {-1.475f,1.475f})
+      walls.push_back({Eigen::Vector3f(.05f*i,y+.02f,0.f)});
+  scan_matching::CeresScanMatcher2D matcher(options.ceres_scan_matcher_options());
+  scan_matching::CeresScanMatcher2D::DegeneracyInfo info;
+  ceres::Solver::Summary summary;
+  auto estimate = transform::Rigid2d::Identity();
+  matcher.Match(Eigen::Vector2d::Zero(), transform::Rigid2d::Identity(),
+                walls, corridor, &estimate, &summary, &info);
+  if (!summary.IsSolutionUsable() || !info.valid ||
+      info.translation_condition <= 1000. ||
+      std::abs(info.degenerate_direction.x()) < .99)
+    throw std::runtime_error("Parallel walls: weak direction not detected");
+  PoseExtrapolator wheel(common::FromSeconds(.001),10.);
+  auto t=common::FromUniversal(1000000000LL);
+  wheel.AddPose(t,id);
+  wheel.AddOdometryData({t,id});
+  wheel.AddOdometryData({t+common::FromSeconds(.1),
+      transform::Rigid3d::Translation({.1,0.,0.})});
+  const auto now=t+common::FromSeconds(.2);
+  if (!wheel.HasFreshOdometry(now) || wheel.HasFreshOdometry(t+common::FromSeconds(.6)))
+    throw std::runtime_error("Wheel freshness failed");
+  const auto predicted=transform::Project2D(wheel.ExtrapolatePose(now));
+  const auto corrected=ConstrainWeakAxis(predicted,
+      transform::Rigid2d({.5,.04},.03),info.degenerate_direction);
+  if ((corrected.translation()-Eigen::Vector2d(.2,.04)).norm()>1e-6 ||
+      std::abs(corrected.rotation().angle()-.03)>1e-6)
+    throw std::runtime_error("Directional wheel constraint failed");
+  std::cout << "PASS: 5 cm wall, repeated geometry, wheel freshness and weak axis\n";
   if (grid->ToProto().SerializeAsString() != original)
     throw std::runtime_error("Reference grid modified");
   std::cout << "PASS: bootstrap, interrupted lock, read-only local frames, loss, "

@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+**环境变化与定位保护** · [短期局部地图、货架歧义、穿墙检测和走廊轮速约束](ENVIRONMENT_CHANGES.md)。短期地图需 guard:=true。
+
 **定位写入隔离修复** · [当前写入规则、验证结果与限制](SUBMAP_ISOLATION.md)。PGM 定位未确认时只外推，不写入子图。
 
 **AGV V2 候选版** · [部署、模拟结果和自动恢复限制](AGV_V2.md)。首次建议用 guard:=true auto_reset:=false。
@@ -10,7 +12,7 @@
 仅保留 2D SLAM、定位、重定位和相关 ROS 2 工具。3D SLAM、3D 轨迹构建器、
 3D 位姿图、3D 子图及相关配置均已移除。
 
-本工作区基于 ROS 2 Humble 验证，上游基线为：
+原工作区基于 ROS 2 Humble，当前分支尚待整包联调。上游基线为：
 
 - Cartographer 2.0.0
 - cartographer_ros 的 ROS 2 分支

@@ -191,32 +191,16 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
     if (degeneracy.translation_condition > threshold) {
       is_long_corridor_ = true;
 
-      // ================= 真正起作用的退化处理 =================
-      // 之前这里只把 is_long_corridor_ 置位并打日志，**没有任何消费者**，
-      // 位姿估计完全不受影响。现在做定向融合：
-      //   沿退化方向（约束最弱的方向）不信匹配结果，保留运动模型外推；
-      //   垂直于退化方向的分量仍然采用匹配结果。
-      // 即：只在"看得见"的方向上相信激光。
       const Eigen::Vector2d v = degeneracy.degenerate_direction;
-      const Eigen::Vector2d delta =
-          pose_observation->translation() - pose_prediction.translation();
-      const double along = delta.dot(v);
-
-      // ===== 兜底 A: 抑制量上限 =====
-      // 单帧抑制超过 0.5 m 更像"匹配飞了"而不是"退化"。
-      // 无差别压掉会掩盖真问题，交给上层（打分门控/重定位）处理。
-      constexpr double kMaxSuppressPerFrame = 0.5;
-      if (std::abs(along) <= kMaxSuppressPerFrame) {
-        const Eigen::Vector2d corrected =
-            pose_prediction.translation() + (delta - along * v);
-        *pose_observation =
-            transform::Rigid2d(corrected, pose_observation->rotation().angle());
-      } else {
-        LOG_EVERY_N(WARNING, 20)
-            << "degenerate suppression skipped: |along|=" << std::abs(along)
-            << " m > " << kMaxSuppressPerFrame
-            << " m (likely a bad match, not degeneracy)";
+      const double along = (pose_observation->translation() -
+                            pose_prediction.translation()).dot(v);
+      if (guarded && (!extrapolator_->HasFreshOdometry(time) ||
+                      std::abs(along) > .5)) {
+        last_pose_source_ = PoseSource::kExtrapolation;
+        return absl::make_unique<transform::Rigid2d>(pose_prediction);
       }
+      *pose_observation = localization_checks::ConstrainWeakAxis(
+          pose_prediction, *pose_observation, v);
 
       // ===== 兜底 B: 连续退化告警 =====
       // 压掉匹配本质是把该方向退化成纯预测。不能无限期持续：
@@ -303,6 +287,8 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
         global_pose, filtered_gravity_aligned_point_cloud, *global_map_);
     if (!check.valid || !std::isfinite(check.score) ||
         check.score < global_max_score_ ||
+        !localization_checks::ClearRays(*global_map_, global_pose,
+            filtered_gravity_aligned_point_cloud, laser_origin_) ||
         !common::ConsistentCandidate(pose_prediction, *pose_observation,
                                      .150001, .100001)) {
       last_pose_source_ = PoseSource::kExtrapolation;
@@ -533,16 +519,39 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   auto global_pose_observation =
       absl::make_unique<transform::Rigid2d>(ceres_init_pose);
   ceres::Solver::Summary summary;
+  scan_matching::CeresScanMatcher2D::DegeneracyInfo geometry;
   ceres_scan_matcher_.Match(
       ceres_init_pose.translation(), ceres_init_pose,
       filtered_gravity_aligned_point_cloud, *global_map_,
-      global_pose_observation.get(), &summary);
+      global_pose_observation.get(), &summary,
+      options_.use_long_corridor_handling() ? &geometry : nullptr);
 
   if (!summary.IsSolutionUsable() ||
       !global_pose_observation->translation().allFinite() ||
       !std::isfinite(global_pose_observation->rotation().angle())) {
     RegisterGlobalMatchFailure();
     return nullptr;
+  }
+  if (options_.use_long_corridor_handling()) {
+    if (!geometry.valid) {
+      RegisterGlobalMatchFailure();
+      return nullptr;
+    }
+    is_long_corridor_ = geometry.translation_condition >
+                        options_.long_corridor_condition_number_threshold();
+    if (is_long_corridor_) {
+      // Project in map coordinates. The prior already integrates wheel speed
+      // in the tracking frame, rotated into local and then map coordinates.
+      if (!last_matching_time_ ||
+          !extrapolator_->HasFreshOdometry(*last_matching_time_)) {
+        LOG_EVERY_N(WARNING, 30) << "Corridor: no fresh wheel odometry";
+        RegisterGlobalMatchFailure();
+        return nullptr;
+      }
+      *global_pose_observation = localization_checks::ConstrainWeakAxis(
+          global_pose_from_prediction, *global_pose_observation,
+          geometry.degenerate_direction);
+    }
   }
   // Ceres is unconstrained. Check its final displacement as well as the
   // discrete seed, widening the next search after a rejected tracking step.
@@ -568,7 +577,9 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
       << ", locked " << is_global_match_;
 
   if (!global_match.valid || !std::isfinite(global_match.score) ||
-      global_match.score < global_max_score_) {
+      global_match.score < global_max_score_ ||
+      !localization_checks::ClearRays(*global_map_, *global_pose_observation,
+          filtered_gravity_aligned_point_cloud, laser_origin_)) {
     RegisterGlobalMatchFailure();
     return nullptr;
   }
@@ -587,6 +598,26 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
     return nullptr;
   }
 
+  // Check before granting a lock and periodically while tracking. Repeated
+  // observations from a single search window cannot prove uniqueness.
+  if ((!is_global_match_ && stable_global_candidate_frames_ >= kGlobalLockStableFrames-1) ||
+      (is_global_match_ && global_search_frame_counter_ % 15 == 1)) {
+    const bool ambiguous = alias_index_->Ambiguous(
+        *global_map_, *global_pose_observation, filtered_gravity_aligned_point_cloud,
+        global_match.score, [&](const transform::Rigid2d& other, double score) {
+          const auto rival = real_time_correlative_scan_matcher_.OneShotMatchScore(
+              other, filtered_gravity_aligned_point_cloud, *global_map_);
+          return rival.valid && rival.score >= global_max_score_ &&
+              rival.score >= score - .10 && localization_checks::ClearRays(
+                  *global_map_, other, filtered_gravity_aligned_point_cloud, laser_origin_);
+        });
+    if (ambiguous) {
+      LOG_EVERY_N(WARNING, 10) << "AMBIGUOUS: competing map poses; insertion blocked";
+      is_global_match_ = false;
+      RegisterGlobalMatchFailure();
+      return nullptr;
+    }
+  }
   global_search_fail_streak_ = 0;
   if (is_global_match_) {
     return absl::make_unique<transform::Rigid2d>(local_pose);
@@ -665,6 +696,7 @@ void LocalTrajectoryBuilder2D::SetGlobalMap(
   global_map_ = global_map;
   last_matching_time_.reset();
   if (global_map_ && options_.use_global_localization()) {
+    alias_index_ = localization_checks::AliasIndex::ForGrid(global_map_);
     simular_valid_ = true;
     force_insert_remaining_ = 0;
   }
@@ -691,6 +723,11 @@ LocalTrajectoryBuilder2D::AddRangeData(
   }
 
   const common::Time& time = synchronized_data.time;
+  // The single-laser AGV has a fixed offset from the tracking frame.
+  laser_origin_.setZero();
+  if (synchronized_data.origins.size() == 1) {
+    laser_origin_ = synchronized_data.origins.front().head<2>().cast<double>();
+  }
   // Initialize extrapolator now if we do not ever use an IMU.
   // 如果不用imu, 就在雷达这初始化位姿推测器
   if (!options_.use_imu_data()) {

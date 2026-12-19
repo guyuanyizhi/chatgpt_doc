@@ -225,7 +225,7 @@ TRAJECTORY_BUILDER_2D.dynamic_object_removal_threshold = 0.3
 
 -- 长走廊退化处理: 开启后通过扫描匹配约束矩阵 (雅可比) 的条件数判断
 -- 是否处于退化环境 (长走廊), 退化时调整匹配策略
-TRAJECTORY_BUILDER_2D.use_long_corridor_handling = false
+TRAJECTORY_BUILDER_2D.use_long_corridor_handling = true
 -- 长走廊判定条件数阈值: 约束矩阵最大/最小特征值比超过该值判定退化
 TRAJECTORY_BUILDER_2D.long_corridor_condition_number_threshold = 1000.
 

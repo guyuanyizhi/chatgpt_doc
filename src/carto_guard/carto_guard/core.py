@@ -22,6 +22,83 @@ def close(a, b, distance=0.15, angle=0.10):
     )
 
 
+def traversed(start, ends, clearance=0.0):
+    """Return ray ids and all cells entered before each endpoint (cell units)."""
+    delta = ends - start
+    length = np.linalg.norm(delta, axis=1)
+    stop = 1.0 - clearance / np.maximum(length, 1e-12)
+    ids = [np.flatnonzero(stop > 0)]
+    cells = [np.tile(np.floor(start).astype(int), (len(ids[0]), 1))]
+    # Cross every vertical and horizontal grid boundary. A diagonal corner
+    # may occur twice, which is harmless for Boolean reductions and clears.
+    for axis in (0, 1):
+        v = delta[:, axis]
+        direction = np.sign(v)
+        first = np.floor(start[axis]) + (direction > 0)
+        count = int(np.ceil(np.max(np.abs(v)))) + 1
+        crossings = first[:, None] + direction[:, None] * np.arange(count)
+        t = (crossings - start[axis]) / np.where(v == 0, 1, v)[:, None]
+        i, j = np.nonzero((v[:, None] != 0) & (t >= 0) & (t < stop[:, None]))
+        ids.append(i)
+        cells.append(np.floor(start + (t[i, j, None] + 1e-10) * delta[i]).astype(int))
+    return np.concatenate(ids), np.concatenate(cells)
+
+
+class RollingGrid:
+    """Short-lived observations in odom. Never referenced by Grid.search."""
+
+    def __init__(self, size=320, resolution=0.1, ttl=5.0):
+        self.size, self.r, self.ttl = size, resolution, ttl
+        self.data = np.full((size, size), -1, dtype=np.int8)
+        self.seen = np.full((size, size), -np.inf)
+        self.corner = None
+        self.stamp = None
+
+    def update(self, now, origin, hits):
+        corner = np.floor(origin / self.r).astype(int) - self.size // 2
+        if self.corner is not None:
+            shift = self.corner - corner
+            if now <= self.stamp or np.any(np.abs(shift) > self.size // 4):
+                self.seen.fill(-np.inf)
+            elif shift.any():
+                self.data = np.roll(self.data, shift[::-1], axis=(0, 1))
+                self.seen = np.roll(self.seen, shift[::-1], axis=(0, 1))
+                for axis, n in enumerate(shift[::-1]):
+                    if n:
+                        band = slice(0, n) if n > 0 else slice(n, None)
+                        self.seen.swapaxes(0, axis)[band] = -np.inf
+        self.corner, self.stamp = corner, now
+        self.data[now - self.seen > self.ttl] = -1
+        ends = hits / self.r - corner
+        if not len(ends):
+            return
+        _, free = traversed(origin / self.r - corner, ends)
+        for cells, value in ((free, 0), (np.floor(ends).astype(int), 100)):
+            x, y = cells[((cells >= 0) & (cells < self.size)).all(axis=1)].T
+            self.data[y, x] = value
+            self.seen[y, x] = now
+
+
+class Audit:
+    """A high local score alone cannot establish a unique location."""
+
+    def __init__(self):
+        self.until = -np.inf
+        self.state = "VERIFYING"
+
+    def check(self, now, expected, result):
+        self.until = now + 3.0
+        if result is None or result[1] < 0.60:
+            self.state = "VERIFYING"
+        elif result[2] < 0.12 or not close(result[0], expected, 0.45, 0.24):
+            self.state = "AMBIGUOUS"
+        else:
+            self.state = "TRACKING"
+
+    def status(self, now):
+        return self.state if now <= self.until else "VERIFYING"
+
+
 class Grid:
     @classmethod
     def load(cls, filename):
@@ -70,16 +147,23 @@ class Grid:
             layer, [uv[..., 1], uv[..., 0]], order=order, mode="constant", cval=0
         )
 
-    def score(self, points, pose):
+    def score(self, points, pose, laser=(0.0, 0.0)):
         hits = transform(points, pose)
         if not self.sample(self.free, pose[None, :2])[0]:
             return 0.0
         support = self.sample(self.field, hits, 1)
         # Penalize rays crossing known walls. Unknown/outside endpoints give
         # no evidence, and no individual return can dominate the mean.
-        fractions = np.linspace(0.12, 0.90, 15)[:, None, None]
-        rays = pose[:2] + fractions * (hits - pose[:2])
-        conflict = self.sample(self.occ, rays).any(axis=0)
+        start = (transform(np.asarray(laser), pose) - self.origin) / self.r
+        ids, cells = traversed(start, (hits - self.origin) / self.r, 1.5)
+        x, y = cells.T
+        inside = (x >= 0) & (x < self.occ.shape[1]) & (y >= 0) & (y < self.occ.shape[0])
+        blocked = ~inside
+        blocked[inside] = self.occ[y[inside], x[inside]]
+        conflict = np.zeros(len(hits), bool)
+        conflict[ids[blocked]] = True
+        if conflict.mean() > 0.20:
+            return 0.0
         known = self.sample(self.known, hits)
         return float(np.mean(support * known * np.where(conflict, 0.25, 1.0)))
 
@@ -93,7 +177,7 @@ class Grid:
             pose = poses[values.argmax()]
         return pose
 
-    def search(self, points):
+    def search(self, points, laser=(0.0, 0.0)):
         # Full 360-degree FFT correlation on a coarse grid. Retain separated
         # peaks across the map, including competitors at the same orientation.
         radius = math.ceil(np.linalg.norm(points, axis=1).max() / self.step)
@@ -115,7 +199,7 @@ class Grid:
         best = []
         for _, seed in sorted(candidates, key=lambda item: -item[0])[:32]:
             pose = self.refine(points, seed)
-            best.append((self.score(points, pose), pose))
+            best.append((self.score(points, pose, laser), pose))
         if not best:
             return None
         best.sort(key=lambda item: -item[0])
