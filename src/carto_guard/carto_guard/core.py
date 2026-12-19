@@ -112,6 +112,28 @@ class Audit:
         return self.state if now <= self.until else "VERIFYING"
 
 
+def select_seeds(candidates):
+    """Keep the top 24 and reserve eight refinement slots for distinct peaks."""
+    ranked = sorted(candidates, key=lambda item: -item[0])
+    if len(ranked) <= 32:
+        return ranked
+    selected = ranked[:24]
+    backups = []
+    for candidate in ranked[24:]:
+        x, y, yaw = candidate[1]
+        for _, (px, py, angle) in selected:
+            if (x - px) ** 2 + (y - py) ** 2 < 0.45**2 and abs(
+                math.remainder(yaw - angle, 2 * math.pi)
+            ) < 0.24:
+                backups.append(candidate)
+                break
+        else:
+            selected.append(candidate)
+            if len(selected) == 32:
+                break
+    return selected + backups[: 32 - len(selected)]
+
+
 class Grid:
     @classmethod
     def load(cls, filename):
@@ -210,7 +232,7 @@ class Grid:
                     xy = self.origin + (np.array([x, y]) + 0.5) * self.step
                     candidates.append((float(scores.flat[i]), np.r_[xy, angle]))
         best = []
-        for _, seed in sorted(candidates, key=lambda item: -item[0])[:32]:
+        for _, seed in select_seeds(candidates):
             pose = self.refine(points, seed)
             best.append((self.score(points, pose, laser), pose))
         if not best:

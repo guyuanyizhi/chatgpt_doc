@@ -72,7 +72,7 @@ inline bool ClearRays(const ProbabilityGrid& grid, const transform::Rigid2d& pos
   return !cloud.empty();
 }
 
-// Search for translated or reversed copies of the observed geometry. A
+// Check repeated structures at all four warehouse aisle headings. A
 // one-cell dilation is used only for proposing alternatives. Full scoring and
 // free-space checks must pass before an alternative can veto the match.
 class AliasIndex {
@@ -120,18 +120,22 @@ class AliasIndex {
     const auto& limits = grid.limits();
     const double r = limits.resolution();
     const auto base = limits.GetCellIndex(pose.translation().cast<float>());
-    for (int sign : {1,-1}) {
+    for (int turn : {0, 2, 1, -1}) {
+      const double heading = pose.rotation().angle() + turn * (M_PI / 2.);
+      const transform::Rigid2d rotated(pose.translation(), heading);
       Eigen::Array2i hits[16];
       for (size_t i = 0; i < 16; ++i) {
         const Eigen::Vector2d p =
-            pose * (double(sign) * cloud[i*cloud.size()/16].position.head<2>().cast<double>());
+            rotated * cloud[i * cloud.size() / 16].position.head<2>().cast<double>();
         hits[i] = limits.GetCellIndex(p.cast<float>());
       }
+      // Multiple anchors can propose exactly the same pose. Count it once.
+      Eigen::Array2i checked[32];
       int verified = 0;
       for (int anchor : {0,5,10}) {
         for (const auto& cell : occupied_) {
           const Eigen::Array2i shift = cell - hits[anchor];
-          if (sign == 1 && shift.cast<double>().matrix().squaredNorm()*r*r < .64)
+          if (turn == 0 && shift.cast<double>().matrix().squaredNorm()*r*r < .64)
             continue;
           const Eigen::Array2i center = base + shift;
           if (!limits.Contains(center) || near_[center.y()*rows_+center.x()]) continue;
@@ -143,10 +147,19 @@ class AliasIndex {
           }
           if (misses > 5) continue;
           // Bound expensive full-cloud evaluations in highly repetitive maps.
-          if (++verified > 32) return true;
+          bool duplicate = false;
+          for (int i = 0; i < verified; ++i) {
+            if ((checked[i] == shift).all()) {
+              duplicate = true;
+              break;
+            }
+          }
+          if (duplicate) continue;
+          if (verified == 32) return true;
+          checked[verified++] = shift;
           const transform::Rigid2d alternative(
               pose.translation() - r * Eigen::Vector2d(shift.y(),shift.x()),
-              pose.rotation().angle() + (sign == 1 ? 0. : M_PI));
+              heading);
           if (verify(alternative, score)) return true;
         }
       }

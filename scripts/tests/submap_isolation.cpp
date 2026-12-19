@@ -114,21 +114,29 @@ int main(int argc, char** argv) {
   }
   if (writes != 1) throw std::runtime_error("Stationary motion filter bypassed");
   MapLimits twin_limits(.05, Eigen::Vector2d(16.,6.), CellLimits(240,440));
-  auto twin = std::make_shared<ProbabilityGrid>(twin_limits,&tables);
-  for (const auto& hit : good) {
-    for (float dx : {0.f,10.f}) {
-      const Eigen::Vector2f xy = hit.position.head<2>() + Eigen::Vector2f(dx,0);
-      twin->SetProbability(twin_limits.GetCellIndex(xy),.9f);
+  // Adjacent aisles can have identical geometry at a different heading.
+  for (int turn : {0, 1, -1, 2}) {
+    auto twin = std::make_shared<ProbabilityGrid>(twin_limits, &tables);
+    const Eigen::Rotation2Df rot(turn * M_PI / 2.);
+    for (const auto& hit : good) {
+      const Eigen::Vector2f xy = hit.position.head<2>();
+      twin->SetProbability(twin_limits.GetCellIndex(xy), .9f);
+      twin->SetProbability(twin_limits.GetCellIndex(
+          rot * xy + Eigen::Vector2f(10.f, 0.f)), .9f);
     }
+    for (int x = 0; x < 240; ++x)
+      for (int y = 0; y < 440; ++y)
+        if (!twin->IsKnown({x,y})) twin->SetProbability({x,y}, .1f);
+    LocalTrajectoryBuilder2D repeated(options, {"scan"});
+    repeated.SetGlobalMap(twin);
+    repeated.SetPose(id, id);
+    for (int i = 0; i < 30; ++i)
+      if (feed(repeated, true))
+        throw std::runtime_error("Ambiguous copy accepted at turn " +
+                                 std::to_string(turn));
+    if (std::string(repeated.TrackingState()) != "AMBIGUOUS")
+      throw std::runtime_error("Missing ambiguity warning");
   }
-  for (int x=0;x<240;++x)
-    for (int y=0;y<440;++y)
-      if (!twin->IsKnown({x,y})) twin->SetProbability({x,y},.1f);
-  LocalTrajectoryBuilder2D repeated(options, {"scan"});
-  repeated.SetGlobalMap(twin);
-  repeated.SetPose(id,id);
-  for (int i=0;i<12;++i)
-    if (feed(repeated,true)) throw std::runtime_error("Ambiguous copy accepted");
 
   // Two straight parallel walls. Estimate the actual weak eigenvector with
   // Ceres rather than providing the direction to the projection test.

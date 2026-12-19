@@ -225,3 +225,36 @@ def test_reject_nonfinite_search_results():
         audit.check(1, pose, bad)
         assert audit.status(1) == "VERIFYING"
         assert not guard.verify(bad) and guard.count == 0
+
+
+def test_quarter_turn_twins_cannot_trigger_reset():
+    from carto_guard.core import Audit
+
+    a = room()
+    for turn in (-1, 1):
+        twin = np.zeros((200, 360), bool)
+        twin[:160, :200] = a
+        twin[:, 200:] = np.rot90(a, turn)
+        grid = Grid(twin, ~twin, 0.05, [0, 0])
+        guard, audit = Guard(), Audit()
+        for _ in range(6):
+            guard.update(0.1)
+        for seed in range(4):
+            pose = np.array([4.2, 3.55, 1.13])
+            result = grid.search(scan(a, pose, seed))
+            assert result[1] > 0.68 and result[2] < 0.12
+            audit.check(seed, pose, result)
+            assert audit.status(seed) == "AMBIGUOUS"
+            assert not guard.verify(result) and guard.count == 0
+
+
+def test_competing_aisle_survives_refinement_budget():
+    from carto_guard.core import select_seeds
+
+    # Headings on either side of the wrap describe the same peak.
+    cluster = [(100 - i, (0.01 * i, 0, (-1) ** i * 3.13)) for i in range(40)]
+    rivals = [(58, (10, 0, 3.13)), (57, (0, 0, 1.57))]
+    seeds = select_seeds(cluster + rivals)
+    assert len(seeds) == 32 and seeds[:24] == cluster[:24]
+    assert all(rival in seeds for rival in rivals)
+    assert select_seeds(cluster) == cluster[:32]
