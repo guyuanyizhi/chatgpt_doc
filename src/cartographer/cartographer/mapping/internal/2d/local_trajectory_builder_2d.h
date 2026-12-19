@@ -173,6 +173,8 @@ class LocalTrajectoryBuilder2D {
   absl::optional<transform::Rigid2d> target_transform_;
   absl::optional<common::Time> last_search_, last_fix_;
   transform::Rigid2d last_search_pose_ = transform::Rigid2d::Identity();
+  double last_coarse_score_ = -1.;
+  bool last_used_map_seed_ = false;
   int rejected_local_ = 0, global_searches_ = 0, local_updates_ = 0;
   bool ambiguous_ = false;
   double distance_without_fix_ = 0.;

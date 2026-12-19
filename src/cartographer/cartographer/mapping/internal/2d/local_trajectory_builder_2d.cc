@@ -373,6 +373,8 @@ sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
 // 单帧有效结果只建立候选; 连续 kGlobalLockStableFrames 个搜索帧在全球系
 // 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
 void LocalTrajectoryBuilder2D::ResetRolling() {
+  last_coarse_score_ = -1.;
+  last_used_map_seed_ = false;
   scene_ = SceneWindow();
   transient_ = TransientReturns();
   std::atomic_store(&diagnostics_, std::shared_ptr<const std::string>());
@@ -542,10 +544,25 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   // RTCSM 原始平均概率分数和结构化全球评分语义不同, 不能混合比较.
   // 这里只为 Ceres 选择初值, 阈值单独定义.
   constexpr double kMinRtcsmScoreForGlobalCeresInit = 0.55;
-  const transform::Rigid2d& ceres_init_pose =
-      rtcsm_score >= kMinRtcsmScoreForGlobalCeresInit
-          ? rtcsm_global_pose
-          : global_pose_prediction;
+  bool use_coarse = rtcsm_score >= kMinRtcsmScoreForGlobalCeresInit;
+  // A thin wall or a small yaw error can depress the subsampled score.
+  // Compare both seeds on the same full scan before discarding the map peak.
+  if (relocation_active_ && !use_coarse && std::isfinite(rtcsm_score)) {
+    const auto score_seed = [&](const transform::Rigid2d& pose) {
+      return real_time_correlative_scan_matcher_.OneShotMatchScore(
+          pose, filtered_gravity_aligned_point_cloud, *global_map_);
+    };
+    const auto peak = score_seed(rtcsm_global_pose);
+    const auto prior = score_seed(global_pose_prediction);
+    use_coarse = peak.valid && peak.score >= global_max_score_ &&
+        (!prior.valid || peak.score > prior.score + .10) &&
+        localization_checks::ClearRays(*global_map_, rtcsm_global_pose,
+            filtered_gravity_aligned_point_cloud, laser_origin_);
+  }
+  last_coarse_score_ = std::isfinite(rtcsm_score) ? rtcsm_score : -1.;
+  last_used_map_seed_ = use_coarse;
+  const auto& ceres_init_pose =
+      use_coarse ? rtcsm_global_pose : global_pose_prediction;
 
   auto global_pose_observation =
       absl::make_unique<transform::Rigid2d>(ceres_init_pose);
@@ -1006,6 +1023,8 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
     const bool reseed = rejected_local_ >= 3;
     if (reseed) {
       transient_ = TransientReturns();
+      last_coarse_score_ = -1.;
+      last_used_map_seed_ = false;
       scene_ = SceneWindow();
       rolling_.reset(new ActiveSubmaps2D(options_.submaps_options()));
       rolling_filter_.reset(new MotionFilter(options_.motion_filter_options()));
@@ -1051,6 +1070,11 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
         << "\",\"nodes\":" << scene_.size()
         << ",\"local_score\":" << local_score
         << ",\"global_score\":" << global_score
+        << ",\"global_searches\":" << global_searches_
+        << ",\"last_coarse_score\":" << last_coarse_score_
+        << ",\"last_used_map_seed\":" << (last_used_map_seed_ ? "true" : "false")
+        << ",\"stable_frames\":" << stable_global_candidate_frames_
+        << ",\"global_locked\":" << (is_global_match_ ? "true" : "false")
         << ",\"points\":" << raw.size()
         << ",\"suspected_dynamic\":" << suspects
         << ",\"filtered\":" << (filter ? suspects : 0) << "}";

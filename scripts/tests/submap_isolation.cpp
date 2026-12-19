@@ -79,6 +79,38 @@ int main(int argc, char** argv) {
     if (!result) throw std::runtime_error("No tracking output");
     return std::move(result->insertion_result);
   };
+  // Soft relocation must correct an inaccurate click, including when the
+  // subsampled coarse score is low. Use the actual map-frame output.
+  for (double noise : {0., .02, .04}) {
+    auto seen = good;
+    for (size_t j = 0; j < seen.size(); ++j) {
+      seen[j].position.x() += noise * std::sin(42. * j);
+      seen[j].position.y() += noise * std::cos(35. * j);
+    }
+    for (double dx : {.1, .2, .3}) {
+      for (double yaw : {0., .1}) {
+        map_from_local = transform::Embed3D(transform::Rigid2d({dx, 0.}, yaw));
+        LocalTrajectoryBuilder2D soft(options, {"scan"});
+        soft.SetGlobalMap(grid);
+        soft.SetPose(id, map_from_local);
+        for (int i = 0; i < 16; ++i) {
+          sensor::TimedPointCloudData scan{
+              common::FromUniversal(1000000000LL + 1000000LL * ++tick),
+              Eigen::Vector3f::Zero(), seen, {}};
+          auto r = soft.AddRangeData("scan", map_from_local, scan);
+          if (!r || (i < 5 && r->insertion_result))
+            throw std::runtime_error("Invalid soft relocation bootstrap");
+          if (i != 15) continue;
+          const auto pose = transform::Project2D(map_from_local * r->local_pose);
+          if (pose.translation().norm() > .03 ||
+              std::abs(pose.rotation().angle()) > .02 ||
+              std::string(soft.TrackingState()) != "TRACKING")
+            throw std::runtime_error("Soft relocation failed to correct seed");
+        }
+      }
+    }
+  }
+  map_from_local = id;
   LocalTrajectoryBuilder2D hard(options, {"scan"});
   hard.EnableLocalOnly();
   hard.SetPose(id, id);
