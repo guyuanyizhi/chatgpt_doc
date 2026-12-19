@@ -76,6 +76,15 @@ common::Time PoseExtrapolator::GetLastExtrapolatedTime() const {
 }
 
 // 将扫描匹配后的pose加入到pose队列中,计算线速度与角速度,并将imu_tracker_的状态更新到time时刻
+void PoseExtrapolator::AddRelocalizedPose(
+    const common::Time time, const transform::Rigid3d& pose) {
+  timed_pose_queue_.clear();
+  linear_velocity_from_poses_.setZero();
+  angular_velocity_from_poses_.setZero();
+  cached_extrapolated_pose_.time = common::Time::min();
+  AddPose(time, pose);
+}
+
 void PoseExtrapolator::AddPose(const common::Time time,
                                const transform::Rigid3d& pose) {
   // 如果imu_tracker_没有初始化就先进行初始化
@@ -99,7 +108,7 @@ void PoseExtrapolator::AddPose(const common::Time time,
   }
 
   // 根据加入的pose计算线速度与角速度
-  UpdateVelocitiesFromPoses();
+  if (timed_pose_queue_.size() >= 2) UpdateVelocitiesFromPoses();
 
   // 将imu_tracker_更新到time时刻
   AdvanceImuTracker(time, imu_tracker_.get());

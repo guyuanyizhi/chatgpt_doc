@@ -16,6 +16,7 @@
 
 #include <exception>
 #include <memory>
+#include <stdexcept>
 
 #include "absl/memory/memory.h"
 #include "cartographer/mapping/2d/probability_grid.h"
@@ -151,7 +152,8 @@ void Run() {
   if (!FLAGS_global_map_pgm.empty()) {
     global_map = LoadGlobalMapFromPgm(FLAGS_global_map_pgm);
     if (global_map == nullptr) {
-      LOG(ERROR) << "Failed to load global map from: " << FLAGS_global_map_pgm;
+      throw std::runtime_error("Cannot load requested global map: " +
+                               FLAGS_global_map_pgm);
     }
   }
 

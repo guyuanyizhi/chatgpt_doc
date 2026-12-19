@@ -154,9 +154,9 @@ int MapBuilderBridge::AddTrajectory(
              ::cartographer::sensor::RangeData range_data_in_local,
              const std::unique_ptr<
                  const ::cartographer::mapping::TrajectoryBuilderInterface::
-                     InsertionResult>) {
-        // 保存local slam 的结果数据 5个参数实际只用了4个
-        OnLocalSlamResult(trajectory_id, time, local_pose, range_data_in_local);
+                     InsertionResult> insertion) {
+        OnLocalSlamResult(trajectory_id, time, local_pose,
+                          std::move(range_data_in_local), insertion != nullptr);
       });
   LOG(INFO) << "Added trajectory with ID '" << trajectory_id << "'.";
 
@@ -714,12 +714,18 @@ MapBuilderBridge::GetTrajectoryNodes() {
 void MapBuilderBridge::OnLocalSlamResult(
     const int trajectory_id, const ::cartographer::common::Time time,
     const Rigid3d local_pose,
-    ::cartographer::sensor::RangeData range_data_in_local) {
-  std::shared_ptr<const LocalTrajectoryData::LocalSlamData> local_slam_data =
-      std::make_shared<LocalTrajectoryData::LocalSlamData>(
-          LocalTrajectoryData::LocalSlamData{time, local_pose,
-                                             std::move(range_data_in_local)});
+    ::cartographer::sensor::RangeData range_data_in_local, bool inserted) {
+  auto local_slam_data = std::make_shared<LocalTrajectoryData::LocalSlamData>(
+      LocalTrajectoryData::LocalSlamData{time, local_pose,
+          std::move(range_data_in_local), absl::nullopt, time});
   absl::MutexLock lock(&mutex_);
+  const auto previous = local_slam_data_.find(trajectory_id);
+  if (inserted) {
+    local_slam_data->last_inserted_pose = local_pose;
+  } else if (previous != local_slam_data_.end()) {
+    local_slam_data->last_inserted_pose = previous->second->last_inserted_pose;
+    local_slam_data->last_insertion_time = previous->second->last_insertion_time;
+  }
   local_slam_data_[trajectory_id] = std::move(local_slam_data);
 }
 

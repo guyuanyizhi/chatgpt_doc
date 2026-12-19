@@ -17,6 +17,7 @@
 #include "cartographer_ros/node.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -1327,18 +1328,27 @@ void Node::SaveLastPose() {
       continue;
     }
     const auto& trajectory_data = entry.second;
-    const Rigid3d tracking_to_local = [&] {
-      if (trajectory_data.trajectory_options.publish_frame_projected_to_2d) {
-        return carto::transform::Embed3D(carto::transform::Project2D(
-            trajectory_data.local_slam_data->local_pose));
-      }
-      return trajectory_data.local_slam_data->local_pose;
-    }();
+    const auto& slam = *trajectory_data.local_slam_data;
+    Rigid3d tracking_to_local = slam.local_pose;
+    if (global_map_ && trajectory_data.trajectory_options.trajectory_builder_options
+                           .trajectory_builder_2d_options().use_global_localization()) {
+      // Never turn an unverified prediction into the next startup seed.
+      if (!slam.last_inserted_pose) continue;
+      const double age = carto::common::ToSeconds(
+          FromRos(this->now()) - slam.last_insertion_time);
+      if (age < 0. || age > 3.) continue;
+      tracking_to_local = *slam.last_inserted_pose;
+    }
+    if (trajectory_data.trajectory_options.publish_frame_projected_to_2d) {
+      tracking_to_local = carto::transform::Embed3D(
+          carto::transform::Project2D(tracking_to_local));
+    }
     const Rigid3d tracking_to_map =
         trajectory_data.local_to_map * tracking_to_local;
 
     // 写文件: x y z qx qy qz qw
-    std::ofstream ofs(node_options_.last_pose_file, std::ios::trunc);
+    const auto temporary = node_options_.last_pose_file + ".tmp";
+    std::ofstream ofs(temporary, std::ios::trunc);
     if (!ofs.is_open()) {
       LOG(WARNING) << "SaveLastPose: cannot open "
                    << node_options_.last_pose_file;
@@ -1350,6 +1360,10 @@ void Node::SaveLastPose() {
         << tracking_to_map.translation().z() << " " << q.x() << " " << q.y()
         << " " << q.z() << " " << q.w();
     ofs.close();
+    if (!ofs || std::rename(temporary.c_str(), node_options_.last_pose_file.c_str()) != 0) {
+      LOG(ERROR) << "Failed to save pose to " << node_options_.last_pose_file;
+      std::remove(temporary.c_str());
+    }
     return;  // 只保存第一条活动轨迹
   }
 }

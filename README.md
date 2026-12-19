@@ -1,5 +1,7 @@
 # carto_ros2_2d
 
+**定位写入隔离修复** · [当前写入规则、验证结果与限制](SUBMAP_ISOLATION.md)。PGM 定位未确认时只外推，不写入子图。
+
 **AGV V2 候选版** · [部署、模拟结果和自动恢复限制](AGV_V2.md)。首次建议用 guard:=true auto_reset:=false。
 
 定位修复版的运行示例、上游差异、模拟结果与限制见 [LOCALIZATION.md](LOCALIZATION.md)。

@@ -94,54 +94,55 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
     const common::Time time, const transform::Rigid2d& pose_prediction,
     const transform::Rigid3d& locale_in_global,
     const sensor::PointCloud& filtered_gravity_aligned_point_cloud) {
-  if (active_submaps_.submaps().empty()) {
-    // 第一条有效点云用预测位姿建立首个 submap, 这不是"匹配失败".
+  const bool guarded = options_.use_global_localization() && global_map_;
+  // Bootstrap against the immutable grid, without consulting a local submap.
+  // In particular, local dynamic filtering cannot remove contradictory
+  // endpoints from the evidence used to authorize an insertion.
+  if (guarded) {
+    if (last_matching_time_ &&
+        (time <= *last_matching_time_ ||
+         common::ToSeconds(time - *last_matching_time_) > 1.)) {
+      is_global_match_ = false;
+      stable_global_candidate_.reset();
+      stable_global_candidate_frames_ = 0;
+      global_search_frame_counter_ = 0;
+      global_search_fail_streak_ = 0;
+    }
+    last_matching_time_ = time;
+    auto global_pose = TryGlobalMatch(
+        pose_prediction, locale_in_global, filtered_gravity_aligned_point_cloud);
+    if (global_pose) {
+      last_pose_source_ = PoseSource::kGlobal;
+      last_accepted_pose_ = *global_pose;
+      has_accepted_pose_ = true;
+      if (options_.log_match_source()) {
+        LOG(INFO) << "SRC=GLOBAL pose=" << *global_pose
+                  << " global_score=" << global_match_score_;
+      }
+      return global_pose;
+    }
+    // Pending, rejected or unlocked: keep odometry/TF alive, never bootstrap
+    // from the prediction or let a stale submap pull the search back.
+    if (!is_global_match_ || global_search_fail_streak_ != 0 ||
+        active_submaps_.submaps().empty()) {
+      last_pose_source_ = PoseSource::kExtrapolation;
+      return absl::make_unique<transform::Rigid2d>(pose_prediction);
+    }
+  } else if (active_submaps_.submaps().empty()) {
+    // Regular mapping and explicitly grid-free localization still bootstrap.
     last_pose_source_ = PoseSource::kLocal;
     last_accepted_pose_ = pose_prediction;
     has_accepted_pose_ = true;
     return absl::make_unique<transform::Rigid2d>(pose_prediction);
   }
 
-  // ==================== 局部子图匹配流程 (官方原有逻辑) ====================
-  // 使用active_submaps_的第一个子图进行匹配
-  // (提前取出: 动态剔除需要局部地图做双判断)
-  std::shared_ptr<const Submap2D> matching_submap =
-      active_submaps_.submaps().front();
-
-  // ==================== 动态障碍物剔除 (开关控制) ====================
-  // 开启 use_dynamic_object_removal 且有全局地图时, 剔除点云中不在静态
-  // 地图上的点 (行人/车辆等动态物体), 避免动态点把匹配带偏.
-  // 剔除后的点云用于全局匹配与局部匹配.
-  // 双判断 (局部+全局都空闲才剔除) 防止位姿偏差时误删正常点
+  const auto matching_submap = active_submaps_.submaps().front();
   const sensor::PointCloud match_point_cloud =
       (options_.use_dynamic_object_removal() && global_map_ != nullptr)
           ? RemoveDynamicPoints(filtered_gravity_aligned_point_cloud,
                                 locale_in_global, pose_prediction,
                                 matching_submap->grid())
           : filtered_gravity_aligned_point_cloud;
-
-  // ==================== 全局定位 (开关控制) ====================
-  // 开启 use_global_localization 且有全局栅格地图时, 先尝试全局匹配打分:
-  // 达到 global_max_score_ 的帧进入连续稳定候选流程, 确认后才采用全局位姿;
-  // 未确认或验证失败时退回局部 submap 匹配.
-  // 全局候选只用于全局定位本身, 绝不作为局部匹配初值. 否则全局地图上的
-  // 错误收敛会污染局部 submap 匹配, 形成全局/局部互相带偏的闭环.
-  if (options_.use_global_localization() && global_map_ != nullptr) {
-    std::unique_ptr<transform::Rigid2d> global_pose = TryGlobalMatch(
-        pose_prediction, locale_in_global, match_point_cloud);
-    if (global_pose != nullptr) {
-      // 每帧来源打印: 全局定位 (带全局打分; log_match_source 开关控制)
-      last_pose_source_ = PoseSource::kGlobal;
-      last_accepted_pose_ = *global_pose;
-      has_accepted_pose_ = true;
-      if (options_.log_match_source()) {
-        LOG(INFO) << "SRC=GLOBAL pose=" << *global_pose
-                  << " (global_score " << global_match_score_ << " >= "
-                  << options_.global_max_score() << ")";
-      }
-      return global_pose;
-    }
-  }
 
   // ==================== 局部子图匹配流程 (官方原有逻辑) ====================
   // 局部 RTCSM 和 Ceres 始终从当前运动预测起步. 全局候选与局部 submap
@@ -291,42 +292,25 @@ std::unique_ptr<transform::Rigid2d> LocalTrajectoryBuilder2D::ScanMatch(
       }
       return absl::make_unique<transform::Rigid2d>(fallback_pose);
     }
-    // ===== 全局一致性检查: 局部位姿转 global 系, 在全局地图打分 =====
-    // 新轨迹 submap 会在 local 系漂, 局部匹配跟着漂 (每帧 +0.7m 实测),
-    // 但漂走的位姿在固定全局地图上分数必然低 -> 拒绝, 防漂移.
-    // 手动重定位尚未稳定锁定时, 点选位置只是搜索中心, 不能用它否决
-    // 由局部 submap 得到的位姿. 锁定后或普通运行阶段才做一致性检查.
-    if (options_.use_global_localization() && global_map_ != nullptr &&
-        (is_global_match_ || !relocation_active_)) {
-      const transform::Rigid2d global_check_pose = transform::Project2D(
-          locale_in_global * transform::Embed3D(*pose_observation));
-      const auto global_check =
-          real_time_correlative_scan_matcher_.OneShotMatchScore(
-              global_check_pose, match_point_cloud, *global_map_);
-      const double global_check_score = global_check.score;
-      if (options_.log_match_source()) {
-        LOG_EVERY_N(INFO, 50)
-            << "Global consistency check: " << global_check_score
-            << " (threshold " << options_.global_max_score() << ")";
-      }
-      if (!global_check.valid || !std::isfinite(global_check_score) ||
-          global_check_score < options_.global_max_score()) {
-        // 局部位姿在全局地图上分低 -> submap 已漂/局部匹配飞走, 拒绝
-        // 同样返回位推 (参照 ODOM_ESTIMATE)
-        last_pose_source_ = PoseSource::kExtrapolation;
-        const transform::Rigid2d fallback_pose = pose_prediction;
-        if (options_.log_match_source()) {
-          LOG(INFO) << "SRC=EXTRAPOLATION pose=" << fallback_pose
-                    << " (global consistency " << global_check_score << " < "
-                    << options_.global_max_score() << ", global_score "
-                    << global_match_score_ << ")";
-        }
-        return absl::make_unique<transform::Rigid2d>(fallback_pose);
-      }
+  }
+
+  // Between global searches a local correction is read-only. Verify it even
+  // when local submap scoring is disabled, using the unmasked cloud.
+  if (guarded) {
+    const auto global_pose = transform::Project2D(
+        locale_in_global * transform::Embed3D(*pose_observation));
+    const auto check = real_time_correlative_scan_matcher_.OneShotMatchScore(
+        global_pose, filtered_gravity_aligned_point_cloud, *global_map_);
+    if (!check.valid || !std::isfinite(check.score) ||
+        check.score < global_max_score_ ||
+        !common::ConsistentCandidate(pose_prediction, *pose_observation,
+                                     .150001, .100001)) {
+      last_pose_source_ = PoseSource::kExtrapolation;
+      return absl::make_unique<transform::Rigid2d>(pose_prediction);
     }
   }
   // 返回ceres计算后的位姿
-  // 每帧来源打印: 局部匹配 (带全局打分: 局部匹配是在全局低分后进行的)
+  // 每帧来源打印: 局部匹配 (带全局打分: 已锁定时的搜索间隔帧只读)
   last_pose_source_ = PoseSource::kLocal;
   last_accepted_pose_ = *pose_observation;
   has_accepted_pose_ = true;
@@ -496,7 +480,7 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   constexpr int kCorridorSearchIntervalFrames = 3;
   constexpr int kLockedSearchIntervalFrames = 3;
   bool should_search = false;
-  if (relocation_active_) {
+  if (relocation_active_ || stable_global_candidate_frames_ > 0) {
     if (global_search_fail_streak_ < kRelocationBurstFrames ||
         global_search_frame_counter_ % 5 == 0) {
       should_search = true;
@@ -632,6 +616,8 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
   }
 
   is_global_match_ = true;
+  // Start the tracking cadence at the confirmed frame.
+  global_search_frame_counter_ = 1;
   relocation_active_ = false;
   stable_global_candidate_.reset();
   stable_global_candidate_frames_ = 0;
@@ -649,7 +635,7 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
  * @return std::unique_ptr<LocalTrajectoryBuilder2D::MatchingResult> 匹配后的结果
  */
 // 重定位时设置目标绝对位姿 (local 系).
-// 前 30 个匹配帧使用该位姿并注入 extrapolator; 全局定位状态同时清零,
+// 首个有效扫描使用该位姿，全局定位状态同时清零,
 // 随后通过连续稳定候选确认后再锁定.
 void LocalTrajectoryBuilder2D::SetPose(
     const transform::Rigid3d& pose,
@@ -665,19 +651,23 @@ void LocalTrajectoryBuilder2D::SetPose(
   stable_global_candidate_frames_ = 0;
   global_search_frame_counter_ = 0;
   global_search_fail_streak_ = 0;
-  // 重定位刚开始: 前 50 帧强制快速插数据 (max_num_range_data=50)
-  // 跳过 motion filter (位姿固定时 motion filter 会挡掉所有插入 ->
-  // 子图空 -> 局部匹配无约束 -> 位推漂移问题)
-  simular_valid_ = false;
-  force_insert_remaining_ = 50;
+  last_matching_time_.reset();
+  // Preserve the legacy warm-up only for trajectories without PGM matching.
+  force_insert_remaining_ = relocation_active_ ? 0 : 50;
+  simular_valid_ = force_insert_remaining_ == 0;
 }
 
 // 设置全局栅格地图 (由外部 PGM 转换加载)
 // 之后每帧 ScanMatch 先在全局地图上小窗搜索并结构化打分. 单帧达到阈值
-// 只建立候选, 连续稳定后才锁定; 未确认或验证失败时仍走局部 submap 匹配.
+// 只建立候选, 连续稳定后才锁定; 未确认或验证失败时仅外推.
 void LocalTrajectoryBuilder2D::SetGlobalMap(
     std::shared_ptr<const ProbabilityGrid> global_map) {
   global_map_ = global_map;
+  last_matching_time_.reset();
+  if (global_map_ && options_.use_global_localization()) {
+    simular_valid_ = true;
+    force_insert_remaining_ = 0;
+  }
   is_global_match_ = false;
   stable_global_candidate_.reset();
   stable_global_candidate_frames_ = 0;
@@ -876,6 +866,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
 
   // local map frame <- gravity-aligned frame
   // 扫描匹配, 进行点云与submap的匹配 (有全局地图时先尝试全局匹配)
+  const bool previously_locked = is_global_match_;
   std::unique_ptr<transform::Rigid2d> pose_estimate_2d =
       ScanMatch(time, pose_prediction, locale_in_global,
                 filtered_gravity_aligned_point_cloud);
@@ -888,15 +879,23 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   // 将二维坐标旋转回之前的姿态
   const transform::Rigid3d pose_estimate =
       transform::Embed3D(*pose_estimate_2d) * gravity_alignment;
-  const bool pose_was_matched =
-      last_pose_source_ != PoseSource::kExtrapolation;
+  // A lock on a previous frame is not permission to insert this one.
+  const bool guarded = options_.use_global_localization() && global_map_;
+  const bool allow_insertion = guarded
+      ? (is_global_match_ && global_search_fail_streak_ == 0 &&
+         last_pose_source_ == PoseSource::kGlobal)
+      : last_pose_source_ != PoseSource::kExtrapolation;
   // 校准位姿估计器 (无条件回喂):
   // timed_pose_queue_ 靠 AddPose 填充, 若 EXTRAPOLATION 帧不回喂,
   // 队列停在最近匹配位姿 -> 位推不再更新 -> 钉在原地 (实测 local_pred
   // 钉 (0,0), 全局搜索中心跟着停 -> 恶性循环).
   // 防漂移靠全局搜索中心锚定 last_accepted_pose_ + Ceres 从位推起步
   // 在全局地图上收敛 (拉回正确位置), 而不是靠不回喂.
-  extrapolator_->AddPose(time, pose_estimate);
+  if (guarded && !previously_locked && is_global_match_) {
+    extrapolator_->AddRelocalizedPose(time, pose_estimate);
+  } else {
+    extrapolator_->AddPose(time, pose_estimate);
+  }
 
   // Step: 8 将 原点位于local坐标系原点处的点云 变换成 原点位于匹配后的位姿处的点云
   sensor::RangeData range_data_in_local =
@@ -907,13 +906,13 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   // 位推以维持跟踪和时序, 但不能把错误位姿下的点云写进子图; 否则错误
   // 观测会污染下一次局部匹配, 形成"越错越难拉回"的闭环.
   std::unique_ptr<InsertionResult> insertion_result;
-  if (pose_was_matched) {
+  if (allow_insertion) {
     insertion_result = InsertIntoSubmap(
         time, range_data_in_local, filtered_gravity_aligned_point_cloud,
         pose_estimate, gravity_alignment.rotation());
-  } else {
+  } else if (last_pose_source_ == PoseSource::kExtrapolation) {
     LOG_EVERY_N(WARNING, 30)
-        << "Skipping submap insertion for unverified extrapolated pose";
+        << "Localization unverified: no submap insertion or pose graph node";
   }
 
   // 计算耗时

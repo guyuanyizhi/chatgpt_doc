@@ -193,7 +193,7 @@ POSE_GRAPH.use_submap_grid_index = true
 -- ==================== 新增功能开关 ====================
 -- 全局定位: 开启后加载 PGM 全局栅格地图, 每帧点云在全局地图上
 -- 小窗搜索并结构化打分. 单帧达到 global_max_score 只进入稳定候选,
--- 连续多个搜索帧一致后才锁定; 未锁定时仍由局部 submap 匹配定位.
+-- 连续六次全局搜索一致才锁定。未确认时仅外推，局部匹配帧只读。
 TRAJECTORY_BUILDER_2D.use_global_localization = true
 -- 结构化分数 = occupied_ratio - 0.75*free_ratio - 0.35*unknown_ratio
 TRAJECTORY_BUILDER_2D.global_max_score = 0.25

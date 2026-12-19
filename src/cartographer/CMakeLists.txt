@@ -348,6 +348,16 @@ target_include_directories(${PROJECT_NAME} PUBLIC
     $<INSTALL_INTERFACE:include>
 )
 
+option(CARTO_SUBMAP_ISOLATION_TEST "Build standalone localization regression" OFF)
+if(CARTO_SUBMAP_ISOLATION_TEST)
+  enable_testing()
+  add_executable(submap_isolation_test
+    "${PROJECT_SOURCE_DIR}/../../scripts/tests/submap_isolation.cpp")
+  target_link_libraries(submap_isolation_test PRIVATE ${PROJECT_NAME})
+  add_test(NAME submap_isolation COMMAND submap_isolation_test
+    "${PROJECT_SOURCE_DIR}/configuration_files/trajectory_builder_2d.lua")
+endif()
+
 # 安装cartographer库
 install(
   TARGETS ${PROJECT_NAME}

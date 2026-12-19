@@ -82,14 +82,14 @@ class LocalTrajectoryBuilder2D {
   // 重定位时设置绝对位姿, 下一次扫描匹配直接用该位姿
   // (覆盖 extrapolator 的预测), 防止新轨迹从错误预测起步漂移
   // relocation_global_target: 用户点击位置的 map 系绝对位姿,
-  // 重定位期间全局搜索中心固定用它 (不受 submap 优化移动影响)
+  // 重定位搜索中心基于该位姿和局部运动增量计算。
   void SetPose(const transform::Rigid3d& pose,
                const transform::Rigid3d& relocation_global_target);
 
   // 设置全局栅格地图 (由外部加载的 PGM 转换而来),
   // 用于全局定位. 每帧点云在全局地图上小窗搜索并结构化打分,
   // 达到阈值的单帧结果只进入候选; 连续多个搜索帧稳定一致后才锁定.
-  // 未锁定或验证失败时仍由局部 submap 匹配提供位姿.
+  // 未锁定或验证失败时仅外推，不写入活动子图。
   void SetGlobalMap(std::shared_ptr<const ProbabilityGrid> global_map);
 
   static void RegisterMetrics(metrics::FamilyFactory* family_factory);
@@ -189,6 +189,7 @@ class LocalTrajectoryBuilder2D {
   double global_max_score_ = 0.25;
   // 全局匹配是否已激活 (分数超过阈值后持续用全局匹配维持位置)
   bool is_global_match_ = false;
+  absl::optional<common::Time> last_matching_time_;
   // 最近一次全局匹配得分 (供日志/调试)
   double global_match_score_ = 0.;
 

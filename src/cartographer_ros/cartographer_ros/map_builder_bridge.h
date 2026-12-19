@@ -65,6 +65,9 @@ class MapBuilderBridge {
       ::cartographer::common::Time time;
       ::cartographer::transform::Rigid3d local_pose;
       ::cartographer::sensor::RangeData range_data_in_local;
+      // A pose that actually produced a pose graph node, never extrapolation.
+      absl::optional<::cartographer::transform::Rigid3d> last_inserted_pose;
+      ::cartographer::common::Time last_insertion_time;
     };
     std::shared_ptr<const LocalSlamData> local_slam_data;
     // local frame 到 global frame 间的坐标变换
@@ -152,13 +155,11 @@ class MapBuilderBridge {
   SensorBridge* sensor_bridge(int trajectory_id);
 
  private:
-  // ROS 2 适配: 与本地 ROS 1 工程保持一致, 只保留 4 个参数
-  // (下游 add_trajectory_builder 回调虽然传 5 个参数, 但第 5 个
-  //  InsertionResult 在本工程里未被使用, 由 lambda 直接丢弃)
   void OnLocalSlamResult(const int trajectory_id,
                          const ::cartographer::common::Time time,
                          const ::cartographer::transform::Rigid3d local_pose,
-                         ::cartographer::sensor::RangeData range_data_in_local)
+                         ::cartographer::sensor::RangeData range_data_in_local,
+                         bool inserted)
       LOCKS_EXCLUDED(mutex_);
 
   absl::Mutex mutex_;

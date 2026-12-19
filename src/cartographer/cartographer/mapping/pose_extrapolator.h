@@ -57,6 +57,10 @@ class PoseExtrapolator : public PoseExtrapolatorInterface {
   common::Time GetLastExtrapolatedTime() const override;
 
   void AddPose(common::Time time, const transform::Rigid3d& pose) override;
+
+  // A map correction is not physical motion. Retain the IMU and odometry
+  // history, but start pose-derived velocities from a new baseline.
+  void AddRelocalizedPose(common::Time time, const transform::Rigid3d& pose);
   void AddImuData(const sensor::ImuData& imu_data) override;
   void AddOdometryData(const sensor::OdometryData& odometry_data) override;
   transform::Rigid3d ExtrapolatePose(common::Time time) override;
