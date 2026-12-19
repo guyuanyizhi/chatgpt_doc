@@ -178,3 +178,16 @@ def test_rolling_grid_without_global_pose():
     assert grid.data[50, 38] == -1 and grid.data[40, 58] == 100
     grid.update(7.0, np.array([20.0, 0.0]), np.empty((0, 2)))
     assert (grid.data == -1).all()
+
+
+def test_local_only_is_not_a_global_fix_or_reset_request():
+    from carto_guard.core import combined_state
+
+    for scan in ("LOST", "TRACKING", "DEGRADED"):
+        assert combined_state("LOCAL_TRACKING", scan, 0.05) == "LOCAL_TRACKING"
+        assert combined_state("AMBIGUOUS", scan, 0.05) == "AMBIGUOUS"
+        assert combined_state("TRACKING", scan, 0.9) == "SENSOR_ERROR"
+    assert combined_state("LOST", "TRACKING", 0.0) == "DEGRADED"
+    assert combined_state("TRACKING", "LOST", 0.0) == "DEGRADED"
+    assert combined_state("LOST", "LOST", 0.1) == "LOST"
+    assert combined_state("TRACKING", "TRACKING", 0.2) == "TRACKING"

@@ -133,6 +133,8 @@ class TrajectoryBuilderInterface {
   // 重定位时设置绝对位姿, 下一次扫描匹配直接使用该位姿
   // (覆盖位姿推测器的预测), 防止新轨迹从错误预测起步漂移
   // relocation_global_target: 用户点击位置的 map 系绝对位姿
+  virtual const char* TrackingState() const { return "UNAVAILABLE"; }
+
   virtual void SetPose(const transform::Rigid3d& pose,
                        const transform::Rigid3d& relocation_global_target) = 0;
 

@@ -19,7 +19,15 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 
 from .core import transform as transform_point
-from .core import Grid, Guard, RecoveryInterlock, close, Audit, RollingGrid
+from .core import (
+    Grid,
+    Guard,
+    RecoveryInterlock,
+    close,
+    Audit,
+    RollingGrid,
+    combined_state,
+)
 
 
 def planar(t):
@@ -42,6 +50,11 @@ class Monitor(Node):
         self.buf = Buffer()
         self.listener = TransformListener(self.buf, self)
         self.guard = Guard()
+        self.frontend = "UNAVAILABLE"
+        self.frontend_time = -1e9
+        self.create_subscription(
+            String, "localization/frontend_state", self.on_frontend, 1
+        )
         self.audit_job = None
         self.audit = Audit()
         self.next_audit = 0.0
@@ -77,11 +90,17 @@ class Monitor(Node):
         self.epoch += 1
         self.guard.cancel()
 
+    def on_frontend(self, msg):
+        self.frontend, self.frontend_time = msg.data, time.monotonic()
+        if msg.data != "LOST":
+            self.invalidate()
+
     def manual(self, msg):
         if msg.header.frame_id == self.frame:
             self.invalidate()
             self.guard = Guard()
             self.audit = Audit()
+            self.frontend_time = -1e9
             self.next_search = time.monotonic() + 10
             self.scans.clear()
             self.rolling = RollingGrid()
@@ -215,6 +234,10 @@ class Monitor(Node):
                     self.get_logger().error(str(error))
                     result = None
                 self.audit.check(now, self.audit_pose, result)
+        # One full-angle verification per tracking episode. During normal
+        # tracking the native alias check remains active, without FFT polling.
+        if self.audit.state == "TRACKING":
+            return "TRACKING"
         if self.audit_job is None and now >= self.next_audit:
             self.audit_owner = self.audit
             self.audit_start = now
@@ -241,7 +264,7 @@ class Monitor(Node):
             self.invalidate()
             self.guard = Guard()
             self.audit = Audit()
-            self.report("LOST", reason="scan_or_tf_timeout")
+            self.report("SENSOR_ERROR", reason="scan_or_tf_timeout")
         # A new scan often arrives before its TF. Keep newer scans queued
         # while selecting the newest frame for which both transforms exist.
         for msg in reversed(self.scans):
@@ -263,13 +286,19 @@ class Monitor(Node):
             self.report("DEGRADED", reason="invalid_scan")
             return
         points, score, current_pose, origin = observation
-        state = self.guard.update(score)
+        scan_state = self.guard.update(score)
+        state = combined_state(self.frontend, scan_state, now - self.frontend_time)
         if state == "TRACKING":
             state = self.tracking_audit(now, points, current_pose, origin)
-        elif state in ("LOST", "DEGRADED"):
+        else:
             self.audit = Audit()
         self.interlock.observe(now, self.guard.good if state == "TRACKING" else 0)
-        data = dict(score=score, stationary=self.stationary(now))
+        data = dict(
+            score=score,
+            stationary=self.stationary(now),
+            frontend=self.frontend,
+            scan_state=scan_state,
+        )
         if state != "LOST" or not data["stationary"]:
             self.invalidate()
             self.report(state, **data)
@@ -288,6 +317,10 @@ class Monitor(Node):
                 data.update(candidate_score=quality, margin=margin)
                 if self.grid.score(points, pose, origin) < 0.65:
                     result = None
+            if result is not None and quality >= 0.68 and margin < 0.12:
+                self.guard.cancel()
+                self.report("AMBIGUOUS", **data)
+                return
             if self.guard.verify(result):
                 message = PoseWithCovarianceStamped()
                 message.header.frame_id = self.frame

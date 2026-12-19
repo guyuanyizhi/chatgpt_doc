@@ -17,6 +17,7 @@
 #ifndef CARTOGRAPHER_MAPPING_INTERNAL_2D_LOCAL_TRAJECTORY_BUILDER_2D_H_
 #define CARTOGRAPHER_MAPPING_INTERNAL_2D_LOCAL_TRAJECTORY_BUILDER_2D_H_
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 
@@ -93,6 +94,10 @@ class LocalTrajectoryBuilder2D {
   // 未锁定或验证失败时仅外推，不写入活动子图。
   void SetGlobalMap(std::shared_ptr<const ProbabilityGrid> global_map);
 
+  const char* TrackingState() const { return tracking_state_.load(); }
+  int GlobalSearches() const { return global_searches_; }
+  int LocalUpdates() const { return local_updates_; }
+
   static void RegisterMetrics(metrics::FamilyFactory* family_factory);
 
  private:
@@ -150,6 +155,26 @@ class LocalTrajectoryBuilder2D {
   const proto::LocalTrajectoryBuilderOptions2D options_;
   ActiveSubmaps2D active_submaps_;
 
+  // Disposable local maps never enter the pose graph. Motion prediction
+  // stays in their continuous frame, even during an absolute correction.
+  std::unique_ptr<ActiveSubmaps2D> rolling_;
+  std::unique_ptr<MotionFilter> rolling_filter_;
+  transform::Rigid2d graph_from_rolling_ = transform::Rigid2d::Identity();
+  absl::optional<transform::Rigid2d> target_transform_;
+  absl::optional<common::Time> last_search_, last_fix_;
+  transform::Rigid2d last_search_pose_ = transform::Rigid2d::Identity();
+  int rejected_local_ = 0, global_searches_ = 0, local_updates_ = 0;
+  bool ambiguous_ = false;
+  double distance_without_fix_ = 0.;
+  absl::optional<transform::Rigid2d> previous_local_;
+  std::atomic<const char*> tracking_state_{"INITIALIZING"};
+
+  void ResetRolling();
+  transform::Rigid2d FuseGlobal(common::Time time,
+      const transform::Rigid2d& local, const transform::Rigid3d& local_to_map,
+      const sensor::PointCloud& cloud, bool* verified);
+
+
   MotionFilter motion_filter_;
   scan_matching::RealTimeCorrelativeScanMatcher2D
       real_time_correlative_scan_matcher_;
@@ -196,14 +221,12 @@ class LocalTrajectoryBuilder2D {
   // 最近一次全局匹配得分 (供日志/调试)
   double global_match_score_ = 0.;
 
-  // 全局搜索节流间隔: 平时每 N 帧做一次小窗口确认 (省 CPU, 30Hz 下 1/5 帧)
-  static constexpr int kGlobalSearchIntervalFrames = 5;
   // 手动重定位后的前 N 帧每帧全角度搜索 (秒响应锁定),
   // 之后降为每 5 帧一次 (点偏/持续失败时节流, 防 CPU 打满)
   static constexpr int kRelocationBurstFrames = 20;
   // 连续全局匹配失败次数. 已锁定时连续失败达到阈值才解锁.
   int global_search_fail_streak_ = 0;
-  // 全局搜索节流帧计数 (每帧自增, 取模判断是否轮到搜索)
+  // Count actual PGM searches, not incoming scans.
   int global_search_frame_counter_ = 0;
 
   // 全局重定位锁定门控. 单帧高分只建立候选, 必须在连续搜索帧中保持

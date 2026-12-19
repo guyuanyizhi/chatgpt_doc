@@ -1,8 +1,8 @@
 # carto_ros2_2d
 
-**环境变化与定位保护** · [短期局部地图、货架歧义、穿墙检测和走廊轮速约束](ENVIRONMENT_CHANGES.md)。短期地图需 guard:=true。
+**当前版本** · [局部 SLAM、全局校正、部署与 CPU 对照测试](LOCAL_FIRST.md)。以下旧文档中关于未确认时仅外推的说明已被本版替代。
 
-**定位写入隔离修复** · [当前写入规则、验证结果与限制](SUBMAP_ISOLATION.md)。PGM 定位未确认时只外推，不写入子图。
+历史设计 · [环境变化保护](ENVIRONMENT_CHANGES.md) · [写入隔离](SUBMAP_ISOLATION.md)
 
 **AGV V2 候选版** · [部署、模拟结果和自动恢复限制](AGV_V2.md)。首次建议用 guard:=true auto_reset:=false。
 

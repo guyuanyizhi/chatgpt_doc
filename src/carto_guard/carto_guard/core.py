@@ -208,6 +208,19 @@ class Grid:
         return pose, score, score - other
 
 
+def combined_state(frontend, scan_state, age):
+    """Only agreement on loss is eligible for automatic recovery."""
+    if not 0 <= age <= 0.65:
+        return "SENSOR_ERROR"
+    if frontend in ("AMBIGUOUS", "VERIFYING", "INITIALIZING", "LOCAL_TRACKING"):
+        return frontend
+    if frontend == "LOST":
+        return "LOST" if scan_state == "LOST" else "DEGRADED"
+    if frontend == "TRACKING":
+        return "TRACKING" if scan_state == "TRACKING" else "DEGRADED"
+    return "SENSOR_ERROR"
+
+
 class Guard:
     def __init__(self):
         self.status = "INITIALIZING"

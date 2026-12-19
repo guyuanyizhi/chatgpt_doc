@@ -105,6 +105,10 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
   }
 
   // 重定位设置的绝对位姿直接转发给 wrapped trajectory builder
+  const char* TrackingState() const override {
+    return wrapped_trajectory_builder_->TrackingState();
+  }
+
   void SetPose(const transform::Rigid3d& pose,
                const transform::Rigid3d& relocation_global_target) override {
     wrapped_trajectory_builder_->SetPose(pose, relocation_global_target);

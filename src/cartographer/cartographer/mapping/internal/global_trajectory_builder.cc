@@ -178,6 +178,10 @@ class GlobalTrajectoryBuilder : public mapping::TrajectoryBuilderInterface {
   }
 
   // 重定位设置的绝对位姿转发给 local trajectory builder
+  const char* TrackingState() const override {
+    return local_trajectory_builder_ ? local_trajectory_builder_->TrackingState() : "UNAVAILABLE";
+  }
+
   void SetPose(const transform::Rigid3d& pose,
                const transform::Rigid3d& relocation_global_target) override {
     local_trajectory_builder_->SetPose(pose, relocation_global_target);

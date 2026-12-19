@@ -79,6 +79,8 @@ class SensorBridge {
   // AGV 定制: 设置重定位的绝对位姿 (local 系)。
   // 第一帧雷达数据到达时, 会把这个位姿传给 trajectory_builder_->SetPose,
   // 让首帧扫描匹配直接使用该位姿, 避免纯定位模式下的初始漂移。
+  const char* TrackingState() const { return trajectory_builder_->TrackingState(); }
+
   void SetPose(const ::cartographer::transform::Rigid3d& carto_pose,
                const ::cartographer::transform::Rigid3d&
                    relocation_global_target);

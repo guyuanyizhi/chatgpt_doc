@@ -48,6 +48,7 @@
 #include "cartographer_ros_msgs/srv/write_state.hpp"
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
@@ -281,6 +282,7 @@ class Node : public ::rclcpp::Node {
       constraint_list_publisher_;
   ::rclcpp::Publisher<::geometry_msgs::msg::PoseStamped>::SharedPtr
       tracked_pose_publisher_;
+  ::rclcpp::Publisher<::std_msgs::msg::String>::SharedPtr tracking_state_publisher_;
   ::rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
       scan_matched_point_cloud_publisher_;
 

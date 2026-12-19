@@ -68,7 +68,7 @@ options = {
 
   lookup_transform_timeout_sec = 0.2,
   submap_publish_period_sec = 0.3,
-  pose_publish_period_sec = 5e-3,
+  pose_publish_period_sec = 0.02,
   trajectory_publish_period_sec = 30e-3,
 
   rangefinder_sampling_ratio = 1.,
@@ -191,9 +191,9 @@ POSE_GRAPH.global_constraint_search_after_n_seconds = 3.
 POSE_GRAPH.use_submap_grid_index = true
 
 -- ==================== 新增功能开关 ====================
--- 全局定位: 开启后加载 PGM 全局栅格地图, 每帧点云在全局地图上
+-- 全局定位: 共享激光前端，优先临时局部 SLAM，按需在 PGM 上
 -- 小窗搜索并结构化打分. 单帧达到 global_max_score 只进入稳定候选,
--- 连续六次全局搜索一致才锁定。未确认时仅外推，局部匹配帧只读。
+-- 连续六次全局搜索一致才锁定。临时子图与位姿图严格隔离。
 TRAJECTORY_BUILDER_2D.use_global_localization = true
 -- 结构化分数 = occupied_ratio - 0.75*free_ratio - 0.35*unknown_ratio
 TRAJECTORY_BUILDER_2D.global_max_score = 0.25

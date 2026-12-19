@@ -354,6 +354,11 @@ if(CARTO_SUBMAP_ISOLATION_TEST)
   add_executable(submap_isolation_test
     "${PROJECT_SOURCE_DIR}/../../scripts/tests/submap_isolation.cpp")
   target_link_libraries(submap_isolation_test PRIVATE ${PROJECT_NAME})
+  add_executable(tracking_benchmark
+    "${PROJECT_SOURCE_DIR}/../../scripts/tests/tracking_benchmark.cpp")
+  target_link_libraries(tracking_benchmark PRIVATE ${PROJECT_NAME})
+  add_test(NAME tracking_benchmark COMMAND tracking_benchmark
+    "${PROJECT_SOURCE_DIR}/configuration_files/trajectory_builder_2d.lua")
   add_test(NAME submap_isolation COMMAND submap_isolation_test
     "${PROJECT_SOURCE_DIR}/configuration_files/trajectory_builder_2d.lua")
 endif()
