@@ -50,6 +50,24 @@ int main(int argc, char** argv) {
       Blocked(wall,{.6,0.},{5.,0.}))
     throw std::runtime_error("Thin wall traversal failed");
 
+  // Ten percent cross a wall. A compact map obstacle alone must not
+  // trigger the stronger continuous-wall veto.
+  ProbabilityGrid cargo(limits, &tables);
+  for (int x = 115; x <= 124; ++x) cargo.SetProbability({x,115}, .9f);
+  sensor::PointCloud sparse, surface;
+  for (int i = 0; i < 100; ++i) {
+    const float y = (i % 10 - 4.5f) * .08f;
+    sparse.push_back({Eigen::Vector3f(i < 10 ? 2.f : -2.f, y, 0.f)});
+    surface.push_back({Eigen::Vector3f(.225f, y, 0.f)});
+  }
+  const auto zero = transform::Rigid2d::Identity();
+  const Eigen::Vector2d origin(-1., 0.);
+  if (!ClearRays(cargo, zero, sparse, origin) ||
+      !ClearRays(wall, zero, surface, origin))
+    throw std::runtime_error("Cargo or surface incorrectly vetoed");
+  if (ClearRays(wall, zero, sparse, origin))
+    throw std::runtime_error("Sparse wall penetration accepted");
+
   const auto original = grid->ToProto().SerializeAsString();
   const auto id = transform::Rigid3d::Identity();
   int tick = 0;

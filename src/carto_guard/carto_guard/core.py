@@ -182,6 +182,33 @@ class Grid:
             layer, [uv[..., 1], uv[..., 0]], order=order, mode="constant", cval=0
         )
 
+    def wall_conflict(self, ids, cells, start, ends):
+        # traversed() groups crossings by axis. Select the nearest occupied
+        # cell on each ray before counting evidence, including diagonal ties.
+        required = max(6, math.ceil(len(ends) / 20))
+        if len(ids) < required:
+            return False
+        d2 = np.sum((cells + 0.5 - start) ** 2, axis=1)
+        order = np.lexsort((d2, ids))
+        rays, index = np.unique(ids[order], return_index=True)
+        first = cells[order[index]]
+        deep = np.linalg.norm(ends[rays] - first - 0.5, axis=1) * self.r >= 0.30
+        if deep.sum() < required:
+            return False
+        unique, counts = np.unique(first[deep], axis=0, return_counts=True)
+        if len(unique) < 3:
+            return False
+        continuous = np.zeros(len(unique), dtype=bool)
+        height, width = self.occ.shape
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            n = math.ceil(0.4 / (self.r * math.hypot(dx, dy)))
+            offset = np.arange(-n, n + 1)
+            x = unique[:, 0, None] + offset * dx
+            y = unique[:, 1, None] + offset * dy
+            valid = ((x >= 0) & (x < width) & (y >= 0) & (y < height)).all(axis=1)
+            continuous[valid] |= self.occ[y[valid], x[valid]].all(axis=1)
+        return continuous.sum() >= 3 and counts[continuous].sum() >= required
+
     def score(self, points, pose, laser=(0.0, 0.0)):
         hits = transform(points, pose)
         if not self.sample(self.free, pose[None, :2])[0]:
@@ -190,7 +217,8 @@ class Grid:
         # Penalize rays crossing known walls. Unknown/outside endpoints give
         # no evidence, and no individual return can dominate the mean.
         start = (transform(np.asarray(laser), pose) - self.origin) / self.r
-        ids, cells = traversed(start, (hits - self.origin) / self.r, 1.5)
+        ends = (hits - self.origin) / self.r
+        ids, cells = traversed(start, ends, 1.5)
         x, y = cells.T
         inside = (x >= 0) & (x < self.occ.shape[1]) & (y >= 0) & (y < self.occ.shape[0])
         blocked = ~inside
@@ -199,6 +227,10 @@ class Grid:
         conflict[ids[blocked]] = True
         if conflict.mean() > 0.20:
             return 0.0
+        if conflict.sum() >= max(6, math.ceil(len(hits) / 20)):
+            occupied = blocked & inside
+            if self.wall_conflict(ids[occupied], cells[occupied], start, ends):
+                return 0.0
         known = self.sample(self.known, hits)
         return float(np.mean(support * known * np.where(conflict, 0.25, 1.0)))
 

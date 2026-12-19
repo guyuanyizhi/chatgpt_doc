@@ -26,7 +26,9 @@ inline transform::Rigid2d ConstrainWeakAxis(const transform::Rigid2d& prediction
 // DDA in Cartographer's reversed (y,x) grid axes. Exclude the return surface
 // and its one-cell quantization halo, not the intervening free space.
 inline bool Blocked(const ProbabilityGrid& grid, const Eigen::Vector2d& start,
-                    const Eigen::Vector2d& end) {
+                    const Eigen::Vector2d& end,
+                    Eigen::Array2i* first_hit = nullptr) {
+  if (first_hit) *first_hit = Eigen::Array2i::Constant(-1);
   const auto& limits = grid.limits();
   const double r = limits.resolution();
   const Eigen::Vector2d uv = (limits.max() - start).reverse() / r;
@@ -49,7 +51,10 @@ inline bool Blocked(const ProbabilityGrid& grid, const Eigen::Vector2d& start,
   double t = 0.;
   while (t < stop) {
     if (!limits.Contains(cell)) return true;
-    if (grid.IsKnown(cell) && grid.GetProbability(cell) >= .55f) return true;
+    if (grid.IsKnown(cell) && grid.GetProbability(cell) >= .55f) {
+      if (first_hit) *first_hit = cell;
+      return true;
+    }
     t = next.minCoeff();
     for (int k = 0; k < 2; ++k) {
       if (next[k] <= t) {
@@ -61,13 +66,47 @@ inline bool Blocked(const ProbabilityGrid& grid, const Eigen::Vector2d& start,
   return false;
 }
 
+// Require contiguous occupancy on both sides of a crossing. This is a
+// geometric cue, not a semantic classification of a permanent wall.
+inline bool OnLongSurface(const ProbabilityGrid& grid, const Eigen::Array2i& hit) {
+  for (const Eigen::Array2i& axis : {Eigen::Array2i(1, 0), Eigen::Array2i(0, 1),
+                                    Eigen::Array2i(1, 1), Eigen::Array2i(1, -1)}) {
+    const int n = std::ceil(.4 / (grid.limits().resolution() *
+                                  axis.cast<double>().matrix().norm()));
+    bool continuous = true;
+    for (int k = 1; k <= n && continuous; ++k) {
+      for (int sign : {-1, 1}) {
+        const Eigen::Array2i q = hit + (sign * k) * axis;
+        if (!grid.limits().Contains(q) || !grid.IsKnown(q) ||
+            grid.GetProbability(q) < .55f) {
+          continuous = false;
+          break;
+        }
+      }
+    }
+    if (continuous) return true;
+  }
+  return false;
+}
+
 inline bool ClearRays(const ProbabilityGrid& grid, const transform::Rigid2d& pose,
                       const sensor::PointCloud& cloud, const Eigen::Vector2d& laser) {
   const Eigen::Vector2d start = pose * laser;
-  size_t blocked = 0;
+  size_t blocked = 0, deep = 0, distinct = 0;
+  Eigen::Array2i cells[3];
   for (const auto& p : cloud) {
     const Eigen::Vector2d end = pose * p.position.head<2>().cast<double>();
-    if (Blocked(grid, start, end) && ++blocked * 5 > cloud.size()) return false;
+    Eigen::Array2i hit;
+    if (!Blocked(grid, start, end, &hit)) continue;
+    if (++blocked * 5 > cloud.size()) return false;
+    if (!grid.limits().Contains(hit) ||
+        (end - grid.limits().GetCellCenter(hit).cast<double>()).norm() < .30 ||
+        !OnLongSurface(grid, hit)) continue;
+    ++deep;
+    size_t i = 0;
+    while (i < distinct && !(cells[i] == hit).all()) ++i;
+    if (i == distinct && distinct < 3) cells[distinct++] = hit;
+    if (deep >= 6 && deep * 20 >= cloud.size() && distinct == 3) return false;
   }
   return !cloud.empty();
 }

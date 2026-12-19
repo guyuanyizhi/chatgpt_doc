@@ -258,3 +258,37 @@ def test_competing_aisle_survives_refinement_budget():
     assert len(seeds) == 32 and seeds[:24] == cluster[:24]
     assert all(rival in seeds for rival in rivals)
     assert select_seeds(cluster) == cluster[:32]
+
+
+def test_sparse_wall_crossing_and_moved_cargo():
+    pose = np.array([5.025, 5.025, 0.0])
+    # 90 returns on the left and 10 on the right. All endpoints match.
+    points = np.vstack(
+        (
+            np.column_stack((np.full(90, -4.0), np.linspace(-2, 2, 90))),
+            np.column_stack((np.full(10, 4.0), np.linspace(-0.4, 0.4, 10))),
+        )
+    )
+    occ = np.zeros((200, 200), bool)
+    occ[:, [20, 180]] = True
+    occ[96:105, 140] = True
+    assert Grid(occ, ~occ, 0.05, [0, 0]).score(points, pose) > 0.8
+    occ[:, 140] = True
+    grid = Grid(occ, ~occ, 0.05, [0, 0])
+    assert grid.score(points, pose) == 0.0
+    points[90:, 0] = 2.0
+    assert grid.score(points, pose) > 0.99
+
+
+def test_diagonal_wall_requires_spatially_distinct_evidence():
+    occ = np.eye(100, dtype=bool)
+    grid = Grid(occ, ~occ, 0.05, [0, 0])
+    start = np.array([10.5, 90.5])
+    ids = np.arange(6)
+    cells = np.repeat(np.arange(48, 54)[:, None], 2, axis=1)
+    ends = np.tile([90.5, 10.5], (120, 1))
+    assert grid.wall_conflict(ids, cells, start, ends)
+    assert not grid.wall_conflict(ids, cells * 0 + 50, start, ends)
+    assert not grid.wall_conflict(ids, cells, start, np.vstack([ends, ends[0]]))
+    ends[:6] = cells + 0.5 + [2, -2]
+    assert not grid.wall_conflict(ids, cells, start, ends)
