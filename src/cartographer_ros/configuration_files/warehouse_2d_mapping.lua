@@ -95,4 +95,7 @@ TRAJECTORY_BUILDER_2D.long_corridor_condition_number_threshold = 50.
 
 -- 每 90 个节点触发一次位姿图优化。
 POSE_GRAPH.optimize_every_n_nodes = 90
+-- 前端继续使用轮速。后端以局部 SLAM 为主，降低轮速转角和位移误差对尾部子图的影响。
+POSE_GRAPH.optimization_problem.odometry_translation_weight = 1e4
+POSE_GRAPH.optimization_problem.odometry_rotation_weight = 1e4
 return options
