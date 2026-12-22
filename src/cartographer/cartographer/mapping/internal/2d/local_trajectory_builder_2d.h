@@ -43,6 +43,8 @@
 namespace cartographer {
 namespace mapping {
 
+class RelocationField;
+
 // Wires up the local SLAM stack (i.e. pose extrapolator, scan matching, etc.)
 // without loop closure.
 // TODO(gaschler): Add test for this class similar to the 3D test.
@@ -175,6 +177,8 @@ class LocalTrajectoryBuilder2D {
   absl::optional<common::Time> last_search_, last_fix_;
   transform::Rigid2d last_search_pose_ = transform::Rigid2d::Identity();
   double last_coarse_score_ = -1.;
+  std::shared_ptr<const RelocationField> field_;
+  bool field_seed_ = false;
   bool last_used_map_seed_ = false;
   int rejected_local_ = 0, global_searches_ = 0, local_updates_ = 0;
   bool ambiguous_ = false;

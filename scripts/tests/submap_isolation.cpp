@@ -1,4 +1,5 @@
 // Run against the real Cartographer 2D front end, without a ROS graph.
+#include "cartographer/mapping/internal/2d/relocation_field.h"
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -68,6 +69,21 @@ int main(int argc, char** argv) {
   if (ClearRays(wall, zero, sparse, origin))
     throw std::runtime_error("Sparse wall penetration accepted");
 
+  // Non-square odd sizes, diagonal EDT, known free space and unknown cells.
+  auto tiny = std::make_shared<ProbabilityGrid>(
+      MapLimits(.05, Eigen::Vector2d(2., 3.), CellLimits(11, 17)), &tables);
+  tiny->SetProbability({4, 10}, .9f);
+  tiny->SetProbability({5, 11}, .1f);
+  tiny->SetProbability({9, 10}, .1f);
+  const auto field = RelocationField::ForGrid(tiny);
+  const double diagonal = .1 + .8 * std::exp(-.05 * .05 / (.065 * .065));
+  if (!field || field != RelocationField::ForGrid(tiny) ||
+      std::abs(field->fine().GetProbability({5, 11}) - diagonal) > .001 ||
+      field->fine().IsKnown({4, 11}) ||
+      field->fine().GetProbability({9, 10}) > .101 ||
+      tiny->GetProbability({5, 11}) > .101)
+    throw std::runtime_error("Invalid field distance, cache or unknown mask");
+
   const auto original = grid->ToProto().SerializeAsString();
   const auto id = transform::Rigid3d::Identity();
   int tick = 0;
@@ -81,45 +97,55 @@ int main(int argc, char** argv) {
   };
   // Soft relocation must correct an inaccurate click, including when the
   // subsampled coarse score is low. Use the actual map-frame output.
-  for (double noise : {0., .02, .04}) {
-    auto seen = good;
-    for (size_t j = 0; j < seen.size(); ++j) {
-      seen[j].position.x() += noise * std::sin(42. * j);
-      seen[j].position.y() += noise * std::cos(35. * j);
-    }
-    for (double dx : {.1, .2, .3}) {
-      for (double yaw : {0., .1}) {
-        map_from_local = transform::Embed3D(transform::Rigid2d({dx, 0.}, yaw));
-        LocalTrajectoryBuilder2D soft(options, {"scan"});
-        soft.SetGlobalMap(grid);
-        soft.SetPose(id, map_from_local);
-        auto previous = transform::Project2D(map_from_local);
-        for (int i = 0; i < 16; ++i) {
-          sensor::TimedPointCloudData scan{
-              common::FromUniversal(1000000000LL + 1000000LL * ++tick),
-              Eigen::Vector3f::Zero(), seen, {}};
-          auto r = soft.AddRangeData("scan", map_from_local, scan);
-          if (!r || (i < 5 && r->insertion_result))
-            throw std::runtime_error("Invalid soft relocation bootstrap");
-          const auto pose = transform::Project2D(map_from_local * r->local_pose);
-          if (i == 0 && ((pose.translation() - previous.translation()).norm() > .001 ||
-                         std::abs(pose.rotation().angle() - yaw) > .001))
-            throw std::runtime_error("First soft pose must use click before lock");
-          const auto step = previous.inverse() * pose;
-          if (step.translation().norm() > .07 ||
-              std::abs(step.rotation().angle()) > .04 ||
-              (r->insertion_result && pose.translation().norm() > .03))
-            throw std::runtime_error("Abrupt or prematurely inserted alignment");
-          previous = pose;
-          if (i != 15) continue;
-          if (pose.translation().norm() > .03 ||
-              std::abs(pose.rotation().angle()) > .02 ||
-              std::string(soft.TrackingState()) != "TRACKING")
-            throw std::runtime_error("Soft relocation failed to correct seed");
+  auto check_seeds = [&](const std::vector<double>& noise_levels,
+                         const std::vector<double>& offsets,
+                         const std::vector<double>& angles, bool off_grid) {
+    for (double noise : noise_levels) {
+      auto seen = good;
+      for (size_t j = 0; j < seen.size(); ++j) {
+        seen[j].position.x() += noise * std::sin(42. * j);
+        seen[j].position.y() += noise * std::cos(35. * j);
+      }
+      for (double dx : offsets) {
+        for (double yaw : angles) {
+          map_from_local = transform::Embed3D(transform::Rigid2d({dx, off_grid ? .025 : 0.}, yaw));
+          LocalTrajectoryBuilder2D soft(options, {"scan"});
+          soft.SetGlobalMap(grid);
+          soft.SetPose(id, map_from_local);
+          auto previous = transform::Project2D(map_from_local);
+          for (int i = 0; i < 16; ++i) {
+            sensor::TimedPointCloudData scan{
+                common::FromUniversal(1000000000LL + 1000000LL * ++tick),
+                Eigen::Vector3f::Zero(), seen, {}};
+            auto r = soft.AddRangeData("scan", map_from_local, scan);
+            if (!r || (i < 5 && r->insertion_result))
+              throw std::runtime_error("Invalid soft relocation bootstrap");
+            const auto pose = transform::Project2D(map_from_local * r->local_pose);
+            if (i == 0 && ((pose.translation() - previous.translation()).norm() > .001 ||
+                           std::abs(pose.rotation().angle() - yaw) > .001))
+              throw std::runtime_error("First soft pose must use click before lock");
+            const auto step = previous.inverse() * pose;
+            if (step.translation().norm() > .07 ||
+                std::abs(step.rotation().angle()) > (off_grid ? .105 : .04) ||
+                (r->insertion_result && pose.translation().norm() > .03))
+              throw std::runtime_error("Abrupt or prematurely inserted alignment");
+            previous = pose;
+            if (off_grid && i == 0 && noise == 0. &&
+                soft.MatchDiagnostics().find("\"field_seed\":true") == std::string::npos)
+              throw std::runtime_error("Field seed missing");
+            if (i != 15) continue;
+            if (pose.translation().norm() > .03 ||
+                std::abs(pose.rotation().angle()) > .02 ||
+                std::string(soft.TrackingState()) != "TRACKING")
+              throw std::runtime_error("Soft relocation failed to correct seed");
+          }
         }
       }
     }
-  }
+  };
+  check_seeds({0., .02, .04}, {.1, .2, .3}, {0., .1}, false);
+  check_seeds({0., .025, .04, .05}, {.125, .225, .305},
+              {.015, .105, .285, .48}, true);
   map_from_local = id;
   LocalTrajectoryBuilder2D hard(options, {"scan"});
   hard.EnableLocalOnly();

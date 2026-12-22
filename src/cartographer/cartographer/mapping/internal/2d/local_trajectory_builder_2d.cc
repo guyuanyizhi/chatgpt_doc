@@ -15,6 +15,7 @@
  */
 
 #include "cartographer/mapping/internal/2d/local_trajectory_builder_2d.h"
+#include "cartographer/mapping/internal/2d/relocation_field.h"
 #include <sstream>
 #include <locale>
 
@@ -374,6 +375,7 @@ sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
 // 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
 void LocalTrajectoryBuilder2D::ResetRolling() {
   last_coarse_score_ = -1.;
+  field_seed_ = false;
   last_used_map_seed_ = false;
   scene_ = SceneWindow();
   transient_ = TransientReturns();
@@ -557,14 +559,46 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
       tracking ? SearchWindowMode::kTracking : SearchWindowMode::kManualRelocation;
 
   transform::Rigid2d rtcsm_global_pose = global_pose_prediction;
-  const double rtcsm_score = real_time_correlative_scan_matcher_.Match(
-      global_pose_prediction, search_point_cloud, *global_map_,
-      &rtcsm_global_pose, search_window_mode);
+  field_seed_ = false;
+  if (relocation_active_ && field_) {
+    // Use a weaker prior only for field refinement. Always run the original
+    // map solver below for degeneracy, odometry and the final certificate.
+    auto opts = options_.ceres_scan_matcher_options();
+    opts.set_translation_weight(1.);
+    opts.set_rotation_weight(2.);
+    scan_matching::CeresScanMatcher2D refine(opts);
+    double best = -1.;
+    for (const auto& seed : field_->Peaks(global_pose_prediction, search_point_cloud)) {
+      auto candidate = seed;
+      ceres::Solver::Summary result;
+      refine.Match(seed.translation(), seed, filtered_gravity_aligned_point_cloud,
+                   field_->fine(), &candidate, &result);
+      if (!result.IsSolutionUsable() || !candidate.translation().allFinite() ||
+          !std::isfinite(candidate.rotation().angle()) ||
+          !common::ConsistentCandidate(global_pose_prediction, candidate, .35, .52))
+        continue;
+      const auto check = real_time_correlative_scan_matcher_.OneShotMatchScore(
+          candidate, filtered_gravity_aligned_point_cloud, *global_map_);
+      if (!check.valid || check.score < global_max_score_ || check.score <= best ||
+          !localization_checks::ClearRays(*global_map_, candidate,
+              filtered_gravity_aligned_point_cloud, laser_origin_)) continue;
+      best = check.score;
+      rtcsm_global_pose = candidate;
+      field_seed_ = true;
+      // No other candidate can improve a perfect original-map score.
+      // The independent ambiguity check still runs before granting a lock.
+      if (best >= 1.) break;
+    }
+  }
+  const double rtcsm_score = field_seed_ ? -1. :
+      real_time_correlative_scan_matcher_.Match(
+          global_pose_prediction, search_point_cloud, *global_map_,
+          &rtcsm_global_pose, search_window_mode);
 
   // RTCSM 原始平均概率分数和结构化全球评分语义不同, 不能混合比较.
   // 这里只为 Ceres 选择初值, 阈值单独定义.
   constexpr double kMinRtcsmScoreForGlobalCeresInit = 0.55;
-  bool use_coarse = rtcsm_score >= kMinRtcsmScoreForGlobalCeresInit;
+  bool use_coarse = field_seed_ || rtcsm_score >= kMinRtcsmScoreForGlobalCeresInit;
   // A thin wall or a small yaw error can depress the subsampled score.
   // Compare both seeds on the same full scan before discarding the map peak.
   if (relocation_active_ && !use_coarse && std::isfinite(rtcsm_score)) {
@@ -647,7 +681,7 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
       << ", free " << global_match.free_ratio << ", known "
       << global_match.known_ratio << ", unknown/outside "
       << global_match.unknown_or_outside_ratio << "), rtcsm_score "
-      << rtcsm_score << ", relocation " << relocation_active_
+      << rtcsm_score << ", field_seed " << field_seed_ << ", relocation " << relocation_active_
       << ", locked " << is_global_match_;
 
   if (!global_match.valid || !std::isfinite(global_match.score) ||
@@ -770,6 +804,8 @@ void LocalTrajectoryBuilder2D::SetPose(
 void LocalTrajectoryBuilder2D::SetGlobalMap(
     std::shared_ptr<const ProbabilityGrid> global_map) {
   global_map_ = global_map;
+  field_ = options_.use_global_localization() && !local_only_
+               ? RelocationField::ForGrid(global_map_) : nullptr;
   ResetRolling();
   last_matching_time_.reset();
   if (global_map_ && options_.use_global_localization()) {
@@ -1044,6 +1080,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
     if (reseed) {
       transient_ = TransientReturns();
       last_coarse_score_ = -1.;
+      field_seed_ = false;
       last_used_map_seed_ = false;
       scene_ = SceneWindow();
       rolling_.reset(new ActiveSubmaps2D(options_.submaps_options()));
@@ -1091,6 +1128,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
         << ",\"local_score\":" << local_score
         << ",\"global_score\":" << global_score
         << ",\"global_searches\":" << global_searches_
+        << ",\"field_seed\":" << (field_seed_ ? "true" : "false")
         << ",\"last_coarse_score\":" << last_coarse_score_
         << ",\"last_used_map_seed\":" << (last_used_map_seed_ ? "true" : "false")
         << ",\"stable_frames\":" << stable_global_candidate_frames_
