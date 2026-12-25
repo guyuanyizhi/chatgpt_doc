@@ -375,6 +375,9 @@ sensor::PointCloud LocalTrajectoryBuilder2D::RemoveDynamicPoints(
 // 保持一致后才锁定. 已锁定时允许偶发失败, 连续失败达到阈值才解锁.
 void LocalTrajectoryBuilder2D::ResetRolling() {
   last_coarse_score_ = -1.;
+  conflict_anchor_.reset();
+  blend_duration_ = 0.;
+  rival_score_ = -1.;
   field_seed_ = false;
   last_used_map_seed_ = false;
   scene_ = SceneWindow();
@@ -458,11 +461,17 @@ transform::Rigid2d LocalTrajectoryBuilder2D::FuseGlobal(
                         .15 * dt / std::max(1e-9, std::abs(angle))});
     } else if (alignment_progress_ > 0. || delta.translation().norm() > .02 ||
                std::abs(angle) > .01) {
-      // Smoothstep over 0.8 s of scan time. Bound changes if a new scan
+      // Smoothstep peaks at 1.5 times the mean rate. Choose the duration
+      // once per blend, keeping a gentle ramp for small heading changes.
+      if (alignment_progress_ == 0.) {
+        blend_duration_ = std::max({.25, 1.5 * delta.translation().norm() / .65,
+                                    std::min(.8, 4. * std::abs(angle))});
+      }
+      // Bound changes if a new scan
       // shifts the target. A fresh match is required to finish alignment.
       const auto ease = [](double x) { return x * x * (3. - 2. * x); };
       const double previous = ease(alignment_progress_);
-      alignment_progress_ = std::min(1., alignment_progress_ + dt / .8);
+      alignment_progress_ = std::min(1., alignment_progress_ + dt / blend_duration_);
       const double fraction = alignment_progress_ >= 1. ? 1. :
           (ease(alignment_progress_) - previous) / std::max(1e-12, 1. - previous);
       ratio = std::min({fraction, .65 * dt / std::max(1e-9, delta.translation().norm()),
@@ -560,6 +569,8 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
 
   transform::Rigid2d rtcsm_global_pose = global_pose_prediction;
   field_seed_ = false;
+  rival_score_ = -1.;
+  std::vector<std::pair<transform::Rigid2d, double>> contenders;
   if (relocation_active_ && field_) {
     // Use a weaker prior only for field refinement. Always run the original
     // map solver below for degeneracy, odometry and the final certificate.
@@ -579,15 +590,14 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
         continue;
       const auto check = real_time_correlative_scan_matcher_.OneShotMatchScore(
           candidate, filtered_gravity_aligned_point_cloud, *global_map_);
-      if (!check.valid || check.score < global_max_score_ || check.score <= best ||
+      if (!check.valid || check.score < global_max_score_ || !std::isfinite(check.score) ||
           !localization_checks::ClearRays(*global_map_, candidate,
               filtered_gravity_aligned_point_cloud, laser_origin_)) continue;
+      contenders.emplace_back(candidate, check.score);
+      if (check.score <= best) continue;
       best = check.score;
       rtcsm_global_pose = candidate;
       field_seed_ = true;
-      // No other candidate can improve a perfect original-map score.
-      // The independent ambiguity check still runs before granting a lock.
-      if (best >= 1.) break;
     }
   }
   const double rtcsm_score = field_seed_ ? -1. :
@@ -704,6 +714,30 @@ LocalTrajectoryBuilder2D::TryGlobalMatch(
                  << " m from prediction), score " << global_match.score;
     RegisterGlobalMatchFailure();
     return nullptr;
+  }
+
+  if (relocation_active_) {
+    // Compare against the actual post-solver pose. Seeds converging to
+    // the same physical location do not constitute independent rivals.
+    double winner_score = global_match.score;
+    for (const auto& contender : contenders) {
+      if (!common::ConsistentCandidate(*global_pose_observation,
+                                       contender.first, .18, .09)) {
+        rival_score_ = std::max(rival_score_, contender.second);
+      } else {
+        winner_score = std::max(winner_score, contender.second);
+      }
+    }
+    const bool tied = rival_score_ >= winner_score - .015;
+    if (tied) conflict_anchor_ = pose_prediction;
+    // A disappearing peak at a stationary viewpoint is not new evidence.
+    if (conflict_anchor_ && (tied || common::ConsistentCandidate(
+            *conflict_anchor_, pose_prediction, .10, .15))) {
+      ambiguous_ = true;
+      RegisterGlobalMatchFailure();
+      return nullptr;
+    }
+    conflict_anchor_.reset();
   }
 
   // Check before granting a lock and periodically while tracking. Repeated
@@ -1128,6 +1162,9 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
         << ",\"local_score\":" << local_score
         << ",\"global_score\":" << global_score
         << ",\"global_searches\":" << global_searches_
+        << ",\"relocation_rival_score\":" << rival_score_
+        << ",\"relocation_conflict\":" << (conflict_anchor_ ? "true" : "false")
+        << ",\"blend_duration_s\":" << blend_duration_
         << ",\"field_seed\":" << (field_seed_ ? "true" : "false")
         << ",\"last_coarse_score\":" << last_coarse_score_
         << ",\"last_used_map_seed\":" << (last_used_map_seed_ ? "true" : "false")

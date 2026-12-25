@@ -133,6 +133,9 @@ int main(int argc, char** argv) {
             if (off_grid && i == 0 && noise == 0. &&
                 soft.MatchDiagnostics().find("\"field_seed\":true") == std::string::npos)
               throw std::runtime_error("Field seed missing");
+            if (!off_grid && noise == 0. && dx == .1 && yaw == 0. &&
+                i == 9 && std::string(soft.TrackingState()) != "TRACKING")
+              throw std::runtime_error("Small correction took over 0.9 seconds");
             if (i != 15) continue;
             if (pose.translation().norm() > .03 ||
                 std::abs(pose.rotation().angle()) > .02 ||
@@ -147,6 +150,37 @@ int main(int argc, char** argv) {
   check_seeds({0., .025, .04, .05}, {.125, .225, .305},
               {.015, .105, .285, .48}, true);
   map_from_local = id;
+  // Two equally good headings inside the manual search window. Repeated
+  // stationary scans must not promote either heading to a verified fix.
+  {
+    auto repeated = std::make_shared<ProbabilityGrid>(limits, &tables);
+    sensor::TimedPointCloud symmetric;
+    for (int i = 0; i < 180; ++i) {
+      const double a = i * M_PI / 90.;
+      const float r = 3.5 + .35 * std::sin(15 * a);
+      const Eigen::Vector3f point(r * std::cos(a), r * std::sin(a), 0.);
+      symmetric.push_back({point, 0.f});
+      const auto cell = limits.GetCellIndex(point.head<2>());
+      if (!repeated->IsKnown(cell)) repeated->SetProbability(cell, .9f);
+    }
+    for (int x = 0; x < 240; ++x)
+      for (int y = 0; y < 240; ++y)
+        if (!repeated->IsKnown({x,y})) repeated->SetProbability({x,y}, .1f);
+    LocalTrajectoryBuilder2D twin(options, {"scan"});
+    twin.SetGlobalMap(repeated);
+    twin.SetPose(id, id);
+    for (int i = 0; i < 12; ++i) {
+      sensor::TimedPointCloudData scan{
+          common::FromUniversal(1000000000LL + 1000000LL * ++tick),
+          Eigen::Vector3f::Zero(), symmetric, {}};
+      auto result = twin.AddRangeData("scan", id, scan);
+      if (!result || result->insertion_result)
+        throw std::runtime_error("Stationary rival accepted");
+    }
+    if (twin.MatchDiagnostics().find("\"relocation_conflict\":true") ==
+        std::string::npos)
+      throw std::runtime_error("Missed rival " + twin.MatchDiagnostics());
+  }
   LocalTrajectoryBuilder2D hard(options, {"scan"});
   hard.EnableLocalOnly();
   hard.SetPose(id, id);

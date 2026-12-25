@@ -38,6 +38,18 @@ ros2 service call /set_hard_relocalization std_srvs/srv/SetBool "{data: false}"
 
 查看 `ros2 topic echo /localization/match_scores`。当 `global_searches` 递增时，`field_seed=true` 代表本次选用了距离场初值，此时未运行原始粗搜索，`last_coarse_score=-1` 属正常情况。是否可用要看 `state`，点选后需等到 TRACKING 再恢复自主行驶。若重新生成或替换 PGM，请重启定位节点加载新地图。
 
+### 相似位置与纠偏时间
+
+软重定位会检查全部距离场候选，即使第一个已得满分。以最终位姿为中心，平移超过 18 cm 或朝向相差超过 0.09 rad 的候选单独比较。各组取原图最高分，竞争位置落后不超过 0.015 分或更高时暂停锁定，清空连续确认计数。这些数值是初始工程参数，未经过不同仓库的标定。窗口外的位置、未进入前三的候选或地图自身错位都可能造成误判。
+
+在同一次连续重定位中，发生冲突后，静止重复扫描不能解除保护。需要相对最近一次冲突移动超过 10 cm 或转向超过 0.15 rad，且新观测不再冲突，再重新累计确认。保持自主导航暂停，可重新点选有明显几何特征的位置。硬模式跳过全局匹配。
+
+在 `/localization/match_scores` 中查看以下字段。
+
+- `relocation_rival_score` 为最近一次搜索的竞争位置最高原图分，-1 表示无可用竞争分。当前输出位姿的 `global_score` 可能还处于过渡阶段，不能直接相减判断冲突。
+- `relocation_conflict` 表示仍在等待新视角。另有全图歧义检查，因此该值为 false 也需查看状态。
+- `blend_duration_s` 是最近一次初始纠偏的计划时长，不含搜索、连续确认或等待新观测的时间。小幅修正可直接完成，其余按距离与角度调整，保留 0.65 m/s 和 1 rad/s 的初始纠偏限速。
+
 ## 核查轨迹
 
 ```bash

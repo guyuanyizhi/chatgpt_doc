@@ -172,6 +172,9 @@ class LocalTrajectoryBuilder2D {
   std::unique_ptr<ActiveSubmaps2D> rolling_;
   std::unique_ptr<MotionFilter> rolling_filter_;
   transform::Rigid2d graph_from_rolling_ = transform::Rigid2d::Identity();
+  double blend_duration_ = 0.;
+  double rival_score_ = -1.;
+  absl::optional<transform::Rigid2d> conflict_anchor_;
   double alignment_progress_ = 0.;
   absl::optional<transform::Rigid2d> target_transform_;
   absl::optional<common::Time> last_search_, last_fix_;
