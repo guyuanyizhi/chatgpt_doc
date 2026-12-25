@@ -1,3 +1,4 @@
+#include "audit.hpp"
 #include "engine.hpp"
 #include <iostream>
 using namespace senad;
@@ -17,6 +18,21 @@ Grid room() {
   return g;
 }
 int main(int argc, char **argv) {
+  Overlap audit(5, 5);
+  auto marker = [](int x, int y) { return x == 2 && y == 2 ? 0 : 205; };
+  audit.add(0, 0, 5, 5, marker);
+  require(audit.gray(12) == 205, "single source");
+  audit.add(0, 0, 5, 5,
+            [](int x, int y) { return x == 3 && y == 2 ? 0 : 254; });
+  require(audit.gray(12) == 254, "neighbor tolerance");
+  audit.add(0, 0, 5, 5, [](int, int) { return 254; });
+  require(audit.gray(12) == 0, "missed conflict");
+  Grid mask(5, 5, .05, {0, 0});
+  for (int i = 0; i < 25; ++i)
+    mask.quality.push_back(audit.gray(i));
+  Scan duplicate(100, mask.center(11));
+  require(mask.inspect({}, duplicate).conflicts == 1,
+          "duplicate endpoint votes");
   auto m = std::make_shared<Atlas>(room());
   Pose truth{{.2, .15}, .12};
   auto s = m->grid.simulate(truth);
@@ -217,6 +233,11 @@ int main(int argc, char **argv) {
           std::cout << "lock " << n << " error " << (result->t - p.t).norm()
                     << " score " << multi.tracks[0].fit.score << " evidence "
                     << multi.tracks[0].evidence << " gap " << multi.gap << "\n";
+          if (!site.grid.quality.empty()) {
+            auto evidence = site.grid.inspect(*result, scan);
+            std::cout << "overlap_cells " << evidence.overlap
+                      << " conflict_cells " << evidence.conflicts << "\n";
+          }
           if (argc == 4) {
             std::cout << "optimized_error_m " << (result->t - opt.t).norm()
                       << " reference_delta_m " << (p.t - opt.t).norm() << "\n";

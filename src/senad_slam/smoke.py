@@ -1,5 +1,7 @@
 """Run inside a sourced ROS 2 workspace, on an isolated DDS domain."""
 import json
+from pathlib import Path
+from rclpy.qos import QoSProfile, DurabilityPolicy
 import math
 import os
 import subprocess
@@ -22,8 +24,19 @@ node = rclpy.create_node("senad_smoke")
 scan = node.create_publisher(LaserScan, "scan", 5)
 seed = node.create_publisher(PoseWithCovarianceStamped, "initialpose", 5)
 states, frames, maps, odoms = [], set(), [], []
+quality_maps, reports = [], []
+
+
+def receive_status(msg):
+    report = json.loads(msg.data)
+    reports.append(report)
+    states.append(report["state"])
+
+
 subscriptions = [
-    node.create_subscription(String, "senad/status", lambda m: states.append(json.loads(m.data)["state"]), 50),
+    node.create_subscription(OccupancyGrid, "senad/map_conflicts", quality_maps.append,
+                             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
+    node.create_subscription(String, "senad/status", receive_status, 50),
     node.create_subscription(TFMessage, "tf", lambda m: frames.update(t.child_frame_id for t in m.transforms), 50),
     node.create_subscription(OccupancyGrid, "map", maps.append, 5),
     node.create_subscription(Odometry, "senad/odom", odoms.append, 5),
@@ -85,16 +98,28 @@ with tempfile.TemporaryDirectory() as root:
                 snap = service("save")
                 assert snap.success, snap.message
                 ref = snap.message + "/map.yaml"
+                # Synthetic mask with a known top-left cell and no map edits.
+                image = Path(snap.message, "map.pgm").read_bytes()
+                header, pixels = image.split(b"255\n", 1)
+                Path(snap.message, "quality.pgm").write_bytes(
+                    header + b"255\n" + bytes([0]) + bytes([254])*(len(pixels)-1))
+                with open(ref, "a") as out:
+                    out.write("conflict_image: quality.pgm\n")
             else:
                 click()
                 feed(16)
                 wait(lambda: "TRACKING" in states)
+                wait(lambda: bool(quality_maps))
+                mask = quality_maps[-1]
+                assert mask.data[-mask.info.width] == 100 and mask.data.count(100) == 1
+                assert any(r["state"] == "TRACKING" and r["overlap_cells"] > 0 for r in reports)
                 assert not service("save").success
                 assert service("hard_next", True).success
                 states.clear()
                 click()
                 feed(5)
                 wait(lambda: "HARD_LOCAL" in states)
+                assert all(r["conflict_cells"] == -1 for r in reports if r["state"] == "HARD_LOCAL")
                 wait(lambda: "STALE" in states)
                 assert service("global").success
                 feed(24)

@@ -37,6 +37,38 @@ struct Grid {
   double r;
   V origin;
   std::vector<int8_t> cells;
+  // 0 = conflict, 205 = insufficient overlap, 254 = other overlap.
+  std::vector<uint8_t> quality;
+  struct Evidence {
+    int overlap = 0;
+    int conflicts = 0;
+  };
+  Evidence inspect(Pose pose, const Scan &scan) const {
+    Evidence result;
+    if (quality.empty())
+      return result;
+    // Count distinct map cells within one cell of scan endpoints. This
+    // measures exposure to mapped conflicts, not a probability of error.
+    std::vector<int> seen;
+    for (const auto &point : scan) {
+      int k = id(pose.apply(point));
+      if (k < 0)
+        continue;
+      int x = k % w, y = k / w;
+      for (int j = std::max(0, y - 1); j <= std::min(h - 1, y + 1); ++j)
+        for (int i = std::max(0, x - 1); i <= std::min(w - 1, x + 1); ++i) {
+          int cell = j * w + i;
+          if (quality[cell] != 205)
+            seen.push_back(cell);
+        }
+    }
+    std::sort(seen.begin(), seen.end());
+    auto end = std::unique(seen.begin(), seen.end());
+    result.overlap = end - seen.begin();
+    result.conflicts = std::count_if(seen.begin(), end,
+                                     [&](int i) { return quality[i] == 0; });
+    return result;
+  }
   // Only writable grids allocate this scratch space, reused across scans.
   std::vector<uint8_t> marks;
   std::vector<int> touched;
@@ -97,6 +129,26 @@ struct Grid {
         double p = (neg ? c : 255 - c) / 255.;
         g.cells[j * w + i] = p > hi ? 8 : p < lo ? -8 : 0;
       }
+    if (y["conflict_image"]) {
+      if (neg)
+        throw std::runtime_error("conflict mask requires non-negated map");
+      in.close();
+      in.open(file.parent_path() / y["conflict_image"].as<std::string>(),
+              std::ios::binary);
+      if (token() != "P5" || std::stoi(token()) != w ||
+          std::stoi(token()) != h || token() != "255")
+        throw std::runtime_error("conflict mask geometry");
+      if (in.get() == '\r' && in.peek() == '\n')
+        in.get();
+      g.quality.resize(g.cells.size());
+      for (int j = h - 1; j >= 0; --j)
+        for (int i = 0; i < w; ++i) {
+          int c = in.get();
+          if (c != 0 && c != 205 && c != 254)
+            throw std::runtime_error("invalid conflict mask");
+          g.quality[j * w + i] = c;
+        }
+    }
     return g;
   }
   void save(fs::path dir) const {

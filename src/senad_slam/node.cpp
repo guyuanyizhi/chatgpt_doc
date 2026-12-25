@@ -24,7 +24,7 @@ struct MotionSample {
 struct Node : rclcpp::Node {
   std::unique_ptr<Engine> e;
   tf2_ros::TransformBroadcaster tf;
-  rclcpp::Publisher<Map>::SharedPtr map;
+  rclcpp::Publisher<Map>::SharedPtr map, conflicts;
   rclcpp::Publisher<Odom>::SharedPtr odom;
   rclcpp::Publisher<Text>::SharedPtr status;
   rclcpp::Subscription<Laser>::SharedPtr scan;
@@ -78,6 +78,9 @@ struct Node : rclcpp::Node {
     status = create_publisher<Text>("senad/status", 10);
     if (!ref.empty()) {
       e->atlas = std::make_shared<Atlas>(Grid::load(ref));
+      if (!e->atlas->grid.quality.empty())
+        conflicts = create_publisher<Map>("senad/map_conflicts",
+                                          rclcpp::QoS(1).transient_local());
       publish(e->atlas->grid);
     } else
       started = true;
@@ -167,6 +170,12 @@ struct Node : rclcpp::Node {
     for (auto c : grid.cells)
       m.data.push_back(c >= 3 ? 100 : c < 0 ? 0 : -1);
     map->publish(m);
+    if (conflicts && !grid.quality.empty()) {
+      m.data.clear();
+      for (auto v : grid.quality)
+        m.data.push_back(v == 0 ? 100 : v == 254 ? 0 : -1);
+      conflicts->publish(m);
+    }
   }
   geometry_msgs::msg::Transform send(Pose p, std::string parent,
                                      std::string child, rclcpp::Time t) {
@@ -181,10 +190,17 @@ struct Node : rclcpp::Node {
     tf.sendTransform(m);
     return m.transform;
   }
-  void report(std::string state) {
+  void report(std::string state, const Scan *scan = nullptr) {
     Text m;
     std::ostringstream out;
-    out << "{\"state\":\"" << state << "\",\"global_score\":" << e->score
+    Grid::Evidence evidence;
+    bool available =
+        scan && conflicts && e->mode != Mode::Hard && !scan->empty();
+    if (available)
+      evidence = e->atlas->grid.inspect(e->pose(), *scan);
+    out << "{\"overlap_cells\":" << (available ? evidence.overlap : -1)
+        << ",\"conflict_cells\":" << (available ? evidence.conflicts : -1)
+        << ",\"state\":\"" << state << "\",\"global_score\":" << e->score
         << ",\"local_score\":" << e->local.filter.local_score
         << ",\"blocked\":" << e->blocked << ",\"gap\":" << e->hypotheses.gap
         << ",\"tracks\":" << e->hypotheses.tracks.size()
@@ -242,7 +258,7 @@ struct Node : rclcpp::Node {
                  std::chrono::steady_clock::now() - start)
                  .count();
     e->busy = cpu_ms > 25;
-    report(e->state);
+    report(e->state, &s);
     if (!e->atlas && !e->graph.nodes.empty() &&
         t - last_map > (e->busy ? 5 : 2)) {
       publish(e->graph.render());
