@@ -1,0 +1,202 @@
+#pragma once
+#include "match.hpp"
+#include <Eigen/Sparse>
+namespace senad {
+struct Graph {
+  struct Node {
+    Pose local, p;
+    Scan s;
+  };
+  struct Edge {
+    int i, j;
+    Pose z;
+    bool loop;
+  };
+  std::vector<Node> nodes;
+  std::vector<Edge> edges;
+  V laser = V::Zero();
+  int rejected = 0;
+  Pose relative(int i, int j) const { return nodes[i].p.inv() * nodes[j].p; }
+  // Incremental active set. Older nodes stay fixed except at loop closure.
+  bool solve(int first) {
+    using Triplet = Eigen::Triplet<double>;
+    first = std::max(1, first);
+    int n = 3 * (int(nodes.size()) - first);
+    if (n <= 0)
+      return true;
+    for (int it = 0; it < 8; ++it) {
+      Eigen::VectorXd b = Eigen::VectorXd::Zero(n);
+      std::vector<Triplet> trip;
+      for (auto &e : edges) {
+        if (e.j < first)
+          continue;
+        Pose z = relative(e.i, e.j);
+        D r;
+        r << z.t - e.z.t, wrap(z.a - e.z.a);
+        M A = M::Zero(), B = M::Identity();
+        B.topLeftCorner<2, 2>() =
+            Eigen::Rotation2Dd(-nodes[e.i].p.a).toRotationMatrix();
+        A = -B;
+        A(0, 2) = z.t.y();
+        A(1, 2) = -z.t.x();
+        M W = M::Identity();
+        W(2, 2) = 9;
+        if (e.loop)
+          W *= 3. / (1. + r.dot(W * r) / .09);
+        auto add = [&](int i, int j, const M &x) {
+          if (i < first || j < first)
+            return;
+          for (int a = 0; a < 3; a++)
+            for (int c = 0; c < 3; c++)
+              trip.emplace_back(3 * (i - first) + a, 3 * (j - first) + c,
+                                x(a, c));
+        };
+        add(e.i, e.i, A.transpose() * W * A);
+        add(e.i, e.j, A.transpose() * W * B);
+        add(e.j, e.i, B.transpose() * W * A);
+        add(e.j, e.j, B.transpose() * W * B);
+        if (e.i >= first)
+          b.segment<3>(3 * (e.i - first)) -= A.transpose() * W * r;
+        b.segment<3>(3 * (e.j - first)) -= B.transpose() * W * r;
+      }
+      Eigen::SparseMatrix<double> H(n, n);
+      H.setFromTriplets(trip.begin(), trip.end());
+      Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver(H);
+      if (solver.info() != Eigen::Success)
+        return false;
+      Eigen::VectorXd dx = solver.solve(b);
+      if (!dx.allFinite())
+        return false;
+      for (int i = first; i < int(nodes.size()); i++) {
+        auto &p = nodes[i].p;
+        p.t += dx.segment<2>(3 * (i - first));
+        p.a = wrap(p.a + dx(3 * (i - first) + 2));
+      }
+      if (dx.norm() < 1e-6)
+        break;
+    }
+    for (auto &e : edges)
+      if (!relative(e.i, e.j).near(e.z, e.loop ? .13 : .06,
+                                   e.loop ? .06 : .035))
+        return false;
+    return true;
+  }
+  bool propose(int i, int j, Pose z) {
+    std::vector<Pose> backup;
+    for (auto &n : nodes)
+      backup.push_back(n.p);
+    edges.push_back({i, j, z, true});
+    if (solve(1))
+      return true;
+    edges.pop_back();
+    for (size_t k = 0; k < nodes.size(); k++)
+      nodes[k].p = backup[k];
+    ++rejected;
+    return false;
+  }
+  void add(Pose local, const Scan &s) {
+    int j = nodes.size();
+    if (!j) {
+      nodes.push_back({local, local, s});
+      return;
+    }
+    if (local.near(nodes.back().local, .22, .19))
+      return;
+    Pose z = nodes.back().local.inv() * local;
+    nodes.push_back({local, nodes.back().p * z, s});
+    edges.push_back({j - 1, j, z, false});
+    // Add a scan-to-keyframe factor to the active eight-pose window.
+    if (j >= 3) {
+      int i = j - 3;
+      Grid g(480, 480, .05, nodes[i].p.t - V(12, 12));
+      g.insert(nodes[i].p, nodes[i].s, laser);
+      Atlas anchor(std::move(g));
+      auto f = anchor.check(nodes[j].p, s, laser);
+      if (f.valid() && !f.weak() && f.score > .73 &&
+          nodes[j].p.near(f.p, .08, .05)) {
+        int first = std::max(1, j - 7);
+        std::vector<Pose> old;
+        for (int k = first; k <= j; ++k)
+          old.push_back(nodes[k].p);
+        edges.push_back({i, j, nodes[i].p.inv() * f.p, false});
+        if (!solve(first)) {
+          edges.pop_back();
+          for (int k = first; k <= j; ++k)
+            nodes[k].p = old[k - first];
+          ++rejected;
+        }
+      }
+    }
+    if (j < 24 || j % 4)
+      return;
+    for (int i = 0; i < j - 20; i += 4) {
+      if ((nodes[i].p.t - nodes[j].p.t).norm() > 1.5)
+        continue;
+      Grid g(480, 480, .05, nodes[i].p.t - V(12, 12));
+      for (int k = i; k < i + 5; k++)
+        g.insert(nodes[k].p, nodes[k].s, laser);
+      Atlas m(std::move(g));
+      auto peaks = m.search(nodes[j].p, s, laser);
+      std::sort(peaks.begin(), peaks.end(),
+                [](auto &a, auto &b) { return a.score > b.score; });
+      if (peaks.empty() || peaks[0].weak() || peaks[0].score < .8)
+        continue;
+      auto best = peaks[0];
+      bool tied = false;
+      for (auto &v : peaks)
+        if (v.score > best.score - .07 && !best.p.near(v.p, .1, .05))
+          tied = true;
+      Pose prev = best.p * z.inv();
+      auto check = m.check(prev, nodes[j - 1].s, laser);
+      if (!tied && check.valid() && check.score > .75 &&
+          prev.near(check.p, .06, .04)) {
+        propose(i, j, nodes[i].p.inv() * best.p);
+        break;
+      }
+    }
+  }
+  Grid render() const {
+    if (nodes.empty())
+      throw std::runtime_error("no keyframes");
+    V lo = nodes[0].p.t, hi = lo;
+    for (auto &n : nodes)
+      for (auto &v : n.s) {
+        lo = lo.cwiseMin(n.p.apply(v));
+        hi = hi.cwiseMax(n.p.apply(v));
+      }
+    V span = (hi - lo) / .05;
+    if (span.maxCoeff() > 16000000)
+      throw std::runtime_error("map too large");
+    Grid g(int(span.x()) + 41, int(span.y()) + 41, .05, lo - V(1, 1));
+    for (auto &n : nodes)
+      g.insert(n.p, n.s, laser);
+    return g;
+  }
+  void save(fs::path dir) const {
+    // The published and saved poses are identical. Never optimize during I/O.
+    if (nodes.empty() || fs::exists(dir))
+      throw std::runtime_error("need nodes and unused version path");
+    auto temp = fs::path(dir.string() + ".partial");
+    if (!fs::create_directory(temp))
+      throw std::runtime_error("snapshot busy");
+    try {
+      auto g = render();
+      g.save(temp);
+      std::ofstream out(temp / "graph.txt");
+      out.exceptions(std::ios::badbit | std::ios::failbit);
+      out << std::setprecision(17);
+      for (auto &n : nodes)
+        out << "v " << n.p.t.transpose() << " " << n.p.a << "\n";
+      for (auto &e : edges)
+        out << "e " << e.i << " " << e.j << " " << e.z.t.transpose() << " "
+            << e.z.a << " " << e.loop << "\n";
+      out.close();
+      Grid::load(temp / "map.yaml");
+      fs::rename(temp, dir);
+    } catch (...) {
+      fs::remove_all(temp);
+      throw;
+    }
+  }
+};
+} // namespace senad

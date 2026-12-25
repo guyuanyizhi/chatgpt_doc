@@ -1,0 +1,179 @@
+#include "engine.hpp"
+#include <iostream>
+using namespace senad;
+void require(bool ok, const char *msg) {
+  if (!ok)
+    throw std::runtime_error(msg);
+}
+Grid room() {
+  Grid g(180, 140, .05, {-4.5, -3.5});
+  for (int y = 0; y < 140; y++)
+    for (int x = 0; x < 180; x++)
+      g.cells[x + y * 180] =
+          (x == 2 || x == 177 || y == 2 || y == 137 || (x == 45 && y < 60) ||
+           (y == 110 && x > 100) || (x == 147 && y < 44))
+              ? 8
+              : -8;
+  return g;
+}
+int main(int argc, char **argv) {
+  auto m = std::make_shared<Atlas>(room());
+  Pose truth{{.2, .15}, .12};
+  auto s = m->grid.simulate(truth);
+  auto copy = m->grid.cells;
+  Engine e({});
+  e.atlas = m;
+  e.reset({{.38, .21}, .24}, Mode::Soft);
+  require(e.pose().t.x() == .38, "click");
+  for (int i = 0; i < 15; i++)
+    e.process(i * .1, s, 0., 0.);
+  std::cout << e.state << " " << e.pose().t.transpose() << " " << e.score
+            << std::endl;
+  require(e.state == "TRACKING" && e.pose().near(truth, .04, .025), "soft");
+  require(!e.process(.1, s), "timestamp");
+  e.reset(truth, Mode::Hard);
+  e.process(2, s);
+  require(e.state == "HARD_LOCAL" && e.score == -1, "hard");
+  require(copy == m->grid.cells, "reference changed");
+  auto all = m->search({}, s, V::Zero(), true);
+  require(std::any_of(all.begin(), all.end(),
+                      [&](auto &v) { return v.p.near(truth, .05, .04); }),
+          "global");
+  Fit a = m->check(truth, s, V::Zero());
+  Fit b = a;
+  b.p.t.x() += 1;
+  Hypotheses h;
+  for (int i = 0; i < 10; i++)
+    require(!h.update(*m, {}, {}, s, V::Zero(), {a, b}), "twins");
+  require(h.conflict.has_value(), "no conflict");
+  auto wall = room();
+  for (int j = 0; j < 140; j++)
+    wall.cells[j * 180 + 105] = 8;
+  Atlas wm(wall);
+  Fit blocked;
+  blocked.p = truth;
+  verify(blocked, wall, wm.fine, s, V::Zero());
+  require(!blocked.valid() && blocked.blocked > .12, "wall");
+  Filter f;
+  Fit line;
+  line.score = 1;
+  line.info.diagonal() << 0, 100, 200;
+  line.p = {{.1, .1}, 0};
+  require(f.correct(line, .1) && f.weak && std::abs(f.pose.t.x()) < 1e-6 &&
+              f.pose.t.y() > .01,
+          "corridor");
+  auto points = deskew({1, 1}, 0, 0, .1, .1, 10, {}, 1, 0);
+  require(std::abs(points.front().x() - .9) < 1e-6, "deskew");
+  Engine moving({});
+  moving.atlas = m;
+  moving.reset(truth, Mode::Soft);
+  for (int i = 0; i < 70; i++) {
+    auto p = truth * step(.15, 0, .1 * i);
+    moving.process(.1 * i, m->grid.simulate(p), .15, 0.);
+  }
+  require(moving.state == "TRACKING" &&
+              moving.pose().near(truth * step(.15, 0, 6.9), .06, .03),
+          "moving");
+  require(moving.local.window.size() > 2, "frozen local");
+  auto unchanged = m->grid.cells;
+  Changes scene;
+  Scan clutter = s;
+  for (int j = 0; j < 50; j++)
+    clutter.push_back(V(.5, .001 * j));
+  auto filtered = scene.observe(*m, truth, clutter, true);
+  require(filtered.size() < clutter.size() && scene.suspected >= 50 &&
+              unchanged == m->grid.cells,
+          "dynamic");
+  Engine mapping({});
+  for (int i = 0; i < 50; i++)
+    mapping.process(.1 * i, m->grid.simulate(truth * step(.2, 0, .1 * i)), .2,
+                    0.);
+  require(mapping.graph.nodes.size() >= 4 &&
+              mapping.pose().near(step(.2, 0, 4.9), .07, .03),
+          "mapping drift");
+  Graph g;
+  for (int i = 0; i < 6; i++)
+    g.add({{.3 * i, 0}, 0}, s);
+  auto end = g.nodes.back().p;
+  require(!g.propose(0, 5, {{-1, 0}, 0}) &&
+              g.nodes.back().p.near(end, 1e-9, 1e-9),
+          "rollback");
+  require(g.propose(0, 5, {{1.47, 0}, 0}), "loop");
+  auto path =
+      fs::temp_directory_path() /
+      ("senad-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  g.save(path);
+  auto reloaded = Grid::load(path / "map.yaml");
+  require(reloaded.w == g.render().w, "snapshot");
+  fs::remove_all(path);
+  std::cout << "PASS simulation\n";
+  if (argc == 3) {
+    Atlas site(Grid::load(argv[1]));
+    std::ifstream in(argv[2]);
+    std::string row;
+    int n = 0, accepted = 0, good = 0;
+    std::vector<double> ms;
+    Hypotheses multi;
+    Pose first, seed;
+    int locked = 0, close = 0;
+    bool done = false;
+    while (std::getline(in, row)) {
+      std::istringstream r(row);
+      Pose p;
+      r >> p.t.x() >> p.t.y() >> p.a;
+      Scan scan;
+      V v;
+      while (r >> v.x() >> v.y())
+        scan.push_back(v);
+      auto t = std::chrono::steady_clock::now();
+      Pose click = p;
+      click.t += Eigen::Rotation2Dd(n * 2.4) * V(.2, 0);
+      click.a += .15;
+      auto peaks = site.search(click, scan, V::Zero());
+      ms.push_back(std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t)
+                       .count());
+      if (!peaks.empty()) {
+        ++accepted;
+        auto best =
+            std::max_element(peaks.begin(), peaks.end(), [](auto &a, auto &b) {
+              return a.score < b.score;
+            });
+        good += best->p.near(p, .1, .05);
+      }
+      if (n % 6 == 0) {
+        multi = {};
+        first = p;
+        seed = click;
+        done = false;
+      }
+      if (!done) {
+        Pose local = first.inv() * p;
+        static Pose prev;
+        if (n % 6 == 0)
+          prev = local;
+        auto result =
+            multi.update(site, prev.inv() * local, local, scan, V::Zero(),
+                         site.search(seed * local, scan, V::Zero()));
+        prev = local;
+        if (result && result->near(seed * local, .350001, .520001)) {
+          std::cout << "lock " << n << " error " << (result->t - p.t).norm()
+                    << " score " << multi.tracks[0].fit.score << " evidence "
+                    << multi.tracks[0].evidence << " gap " << multi.gap << "\n";
+          done = true;
+          ++locked;
+          close += result->near(p, .1, .05);
+        }
+      }
+      ++n;
+    }
+    std::cout << "six-node groups " << n / 6 << " locked " << locked
+              << " close " << close << "\n";
+    require(n > 0, "empty replay");
+    std::sort(ms.begin(), ms.end());
+    std::cout << "nodes " << n << " candidate " << accepted << " close " << good
+              << " p95_ms " << ms[int(n * .95)] << "\n";
+  }
+}
