@@ -65,6 +65,7 @@ struct Local {
   std::unique_ptr<Atlas> map;
   V laser = V::Zero();
   bool good = false;
+  bool unsupported_axis = false;
   void update(const Scan &s) {
     auto p = filter.pose;
     if (!good || (!window.empty() && window.back().first.near(p, .14, .11)))
@@ -77,13 +78,34 @@ struct Local {
       g.insert(q, scan, laser);
     map = std::make_unique<Atlas>(std::move(g));
   }
-  Scan process(double dt, const Scan &raw, std::optional<double> v,
+  void process(double dt, const Scan &raw, std::optional<double> v,
                std::optional<double> gyro, double wz) {
-    filter.predict(dt, v, gyro, wz);
+    const Pose prior = filter.pose;
     good = raw.size() >= 20;
-    if (map && good)
-      good = filter.correct(map->check(filter.pose, raw, laser), dt);
-    return raw;
+    unsupported_axis = false;
+    filter.local_score = 0;
+    if (!v && !good)
+      filter.speed = 0;
+    filter.predict(dt, v, gyro, wz);
+    if (map && good) {
+      auto fit = map->check(filter.pose, raw, laser);
+      unsupported_axis = fit.weak() && (!v || filter.slip);
+      if (unsupported_axis) {
+        // Coasting along an unobservable corridor is not a measurement.
+        // Do not insert a keyframe or certify a global fix from this scan.
+        filter.weak = true;
+        filter.local_score = fit.score;
+        filter.pose.t = prior.t;
+        filter.speed = 0;
+        good = false;
+        return;
+      }
+      good = filter.correct(fit, dt);
+      if (!good && !v) {
+        filter.pose.t = prior.t;
+        filter.speed = 0;
+      }
+    }
   }
 };
 // Returns are expressed in base coordinates at the last beam.

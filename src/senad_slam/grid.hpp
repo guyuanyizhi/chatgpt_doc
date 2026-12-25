@@ -37,6 +37,9 @@ struct Grid {
   double r;
   V origin;
   std::vector<int8_t> cells;
+  // Only writable grids allocate this scratch space, reused across scans.
+  std::vector<uint8_t> marks;
+  std::vector<int> touched;
   Grid(int x, int y, double res, V o) : w(x), h(y), r(res), origin(o) {
     if (x <= 0 || y <= 0 || int64_t(x) * y > 16000000 ||
         !(res >= .02 && res <= .2) || !o.allFinite())
@@ -123,29 +126,31 @@ struct Grid {
     }
   }
   void insert(Pose p, const Scan &s, V laser = V::Zero()) {
-    std::vector<int> hits, miss;
+    if (marks.empty())
+      marks.resize(cells.size());
+    touched.clear();
+    auto mark = [&](int k, uint8_t value) {
+      if (!marks[k])
+        touched.push_back(k);
+      marks[k] |= value;
+    };
+    const V start = p.apply(laser);
     for (auto &v : s) {
       V b = p.apply(v);
       int end = id(b);
       if (end >= 0)
-        hits.push_back(end);
-      ray(p.apply(laser), b, [&](int k) {
-        if (k != end)
-          miss.push_back(k);
+        mark(end, 2);
+      ray(start, b, [&](int k) {
+        mark(k, 1);
         return true;
       });
     }
-    auto unique = [](auto &v) {
-      std::sort(v.begin(), v.end());
-      v.erase(std::unique(v.begin(), v.end()), v.end());
-    };
-    unique(miss);
-    unique(hits);
-    for (int k : miss)
-      if (!std::binary_search(hits.begin(), hits.end(), k))
-        cells[k] = std::max(-8, cells[k] - 1);
-    for (int k : hits)
-      cells[k] = std::min(12, cells[k] + 5);
+    // Apply once per cell, with endpoint hits taking precedence over rays.
+    for (int k : touched) {
+      cells[k] = marks[k] & 2 ? std::min(12, cells[k] + 5)
+                              : std::max(-8, cells[k] - 1);
+      marks[k] = 0;
+    }
   }
   Scan simulate(Pose p, int beams = 360, double range = 12) const {
     Scan s;

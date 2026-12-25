@@ -49,32 +49,37 @@ struct Engine {
     failures = 0;
     next = 0;
     score = -1;
+    blocked = 0;
     travel = 0;
     last_verified = -1;
     state = m == Mode::Hard ? "HARD_LOCAL" : "UNVERIFIED";
   }
-  void wide(const Scan &s, double now) {
+  std::vector<Fit> wide(const Scan &s, double now) {
     if (!pending.valid()) {
       if (now < next)
-        return;
+        return {};
       search_origin = local.filter.pose;
       auto m = atlas;
       auto l = sensor.t;
       pending = std::async(std::launch::async, [m, l, s, this] {
         return m->search({}, s, l, true, &cancel);
       });
-      return;
+      return {};
     }
     if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-      return;
+      return {};
     auto peaks = pending.get();
     next = now + 2;
     Pose delta = search_origin.inv() * local.filter.pose;
+    // These seeds already refer to the current scan. Pass them as fresh
+    // observations, never as previous tracks (which advance by motion).
+    std::vector<Fit> current;
     for (auto &v : peaks) {
       auto q = atlas->check(v.p * delta, s, sensor.t);
       if (q.valid() && (v.p * delta).near(q.p, .2, .1))
-        hypotheses.tracks.push_back({q, q.score, 1});
+        current.push_back(q);
     }
+    return current;
   }
   bool process(double time, const Scan &s, std::optional<double> v = {},
                std::optional<double> gyro = {}, double wz = 0) {
@@ -86,15 +91,22 @@ struct Engine {
       dt = 0;
       local.filter.speed = 0;
       local.filter.P += Filter::Cov::Identity() * .05;
-      if (mode != Mode::Mapping && mode != Mode::Hard && confirmed)
-        reset(pose(), Mode::Recovery);
-      else
-        hypotheses = {};
+      if (mode != Mode::Mapping && mode != Mode::Hard) {
+        // Cancel any search whose origin predates the interruption.
+        // An unverified manual click must not escalate to full-map search.
+        reset(pose(), confirmed ? Mode::Recovery : mode);
+      }
     }
     auto prev = local.filter.pose;
     local.process(dt, s, v, gyro, wz);
     auto q = local.filter.pose;
     Pose motion = prev.inv() * q;
+    if (local.unsupported_axis) {
+      if (mode != Mode::Mapping && mode != Mode::Hard)
+        reset(pose(), confirmed ? Mode::Recovery : mode);
+      state = "DEGENERATE";
+      return true;
+    }
     if (mode == Mode::Mapping || mode == Mode::Hard) {
       local.update(s);
       if (mode == Mode::Mapping && local.good) {
@@ -110,7 +122,11 @@ struct Engine {
     travel += motion.t.norm();
     if (!local.good || s.size() < 20) {
       state = "DEGRADED";
-      hypotheses.tracks.clear();
+      if (pending.valid())
+        reset(pose(), mode);
+      hypotheses = {};
+      score = -1;
+      blocked = 0;
       target.reset();
       if (confirmed) {
         confirmed = false;
@@ -138,7 +154,7 @@ struct Engine {
                 }),
             tracks.end());
       } else if (hypotheses.tracks.empty())
-        wide(s, time);
+        fresh = wide(s, time);
       auto result =
           hypotheses.update(*atlas, motion, q, s, sensor.t, std::move(fresh));
       score = -1;

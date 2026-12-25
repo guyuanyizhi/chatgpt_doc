@@ -60,13 +60,25 @@ ros2 service call /senad/global std_srvs/srv/Trigger '{}'
 cmake -S src/senad_slam -B build/senad-audit -DWITH_ROS=OFF -DWITH_PBSTREAM=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/senad-audit
 build/senad-audit/senad_extract input.pbstream audit
-build/senad-audit/senad_test audit/global.yaml audit/scans.txt
+build/senad-audit/senad_test audit/global.yaml audit/scans.txt audit/optimized.txt
 build/senad-audit/senad_test audit/local_diagnostic.yaml audit/scans.txt
 ```
 
 global 使用保存后的位姿，local_diagnostic 只使用子图局部位姿，忽略所有后端修正。仅供查错，不能直接替换导航图。扫描是关键帧过滤点云，验证使用记录的局部位姿增量。若全局地图原点与局部系不同，直接比较会包含该坐标变换，不能当作绝对定位精度。
 
-## 本次验收
+### 如何判断参考轨迹偏差
+
+使用同一次导出生成的 optimized.txt，每行对应 scans.txt 同一节点的后端位姿。第三个输入只用于计算误差，搜索和运动增量仍使用原有输入，以便对照。输出 error 为对局部参考的平移误差，optimized_error_m 为对后端参考的平移误差，reference_delta_m 为两套参考的距离。optimized_close 同时要求距离不超过 10 cm、角度不超过 0.05 rad。两套参考均来自同一份建图记录，不能代替独立真值。
+
+旧图的六组锁定中，按局部参考达标四组，按后端参考达标一组。末节点相对局部参考差 19.3 cm，相对后端参考差 7.9 cm。第 66 个节点分别差 19.6 cm 和 13.8 cm。不能通过选取更有利的参考系认定已修复偏差。该图仍不建议用于导航。
+
+### 全图恢复和退化保护
+
+全图后台搜索的候选只补偿一次运动，返回后由当前观测开始计数。至少六次独立时间戳的有效匹配才可确认。超过 0.5 秒的激光间隔会丢弃旧搜索结果，未确认的软点选仍在原有局部窗口内搜索。无有效轮速且激光几何退化时，或检测到打滑且激光退化时，状态为 DEGENERATE，暂停平移和关键帧写入。此时机器人可能仍在运动，需要外部安全控制器停止车辆。等待传感器恢复并重新验证位置。
+
+栅格写入用每帧触及的单元列表去重，同一帧每格仅更新一次，命中优先。写入地图额外使用每格一字节标志和可复用的索引列表，读取静态地图不分配这两项缓存。
+
+## 初版验收
 
 | 环节 | 已实现和测试 | 局限 |
 |---|---|---|

@@ -28,6 +28,12 @@ int main(int argc, char **argv) {
   std::ofstream scans(dir / "scans.txt");
   scans.exceptions(std::ios::badbit | std::ios::failbit);
   scans << std::setprecision(12);
+  std::ofstream reference(dir / "optimized.txt");
+  reference.exceptions(std::ios::badbit | std::ios::failbit);
+  reference << std::setprecision(12);
+  std::map<int, transform::Rigid3d> nodes;
+  for (auto &node : traj.node())
+    nodes.emplace(node.node_index(), transform::ToRigid3(node.pose()));
   std::map<int, transform::Rigid3d> poses;
   for (auto &sub : traj.submap())
     poses.emplace(sub.submap_index(), transform::ToRigid3(sub.pose()));
@@ -49,6 +55,10 @@ int main(int argc, char **argv) {
       auto g = transform::Rigid3d::Rotation(
           transform::ToEigen(n.gravity_alignment()).inverse());
       auto p = transform::Project2D(transform::ToRigid3(n.local_pose()) * g);
+      const int id = data.node().node_id().node_index();
+      auto opt = transform::Project2D(nodes.at(id) * g);
+      reference << opt.translation().x() << " " << opt.translation().y() << " "
+                << opt.rotation().angle() << "\n";
       auto cloud =
           sensor::CompressedPointCloud(n.filtered_gravity_aligned_point_cloud())
               .Decompress();
@@ -62,6 +72,7 @@ int main(int argc, char **argv) {
   if (global.empty() || !reader.eof())
     return 6;
   scans.close();
+  reference.close();
   auto render = [&](auto &slices, std::string name) {
     auto result = io::PaintSubmapSlices(slices, .05);
     io::Image im(std::move(result.surface));

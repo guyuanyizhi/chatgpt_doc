@@ -20,6 +20,32 @@ int main(int argc, char **argv) {
   auto m = std::make_shared<Atlas>(room());
   Pose truth{{.2, .15}, .12};
   auto s = m->grid.simulate(truth);
+  Grid rays(100, 100, .05, {-2.5, -2.5});
+  rays.insert({}, {{1, 0}, {1, 0}, {2, 0}});
+  require(rays.at({1, 0}) == 5 && rays.at({.5, 0}) == -1, "duplicate rays");
+  rays.insert({}, {{2, 0}});
+  require(rays.at({1, 0}) == 4 && rays.at({.5, 0}) == -2, "stale cell marks");
+  Local lost;
+  lost.filter.speed = 1.;
+  lost.process(.1, {}, {}, {}, 0);
+  require(!lost.good && lost.filter.pose.t.isZero(), "blind coasting");
+  Grid corridor(240, 120, .05, {-6, -3});
+  for (int i = 0; i < 240; i++) {
+    corridor.cells[i + 240 * 30] = 8;
+    corridor.cells[i + 240 * 90] = 8;
+  }
+  Scan parallel;
+  for (int i = 20; i < 220; i += 2) {
+    parallel.push_back(corridor.center(i + 240 * 30));
+    parallel.push_back(corridor.center(i + 240 * 90));
+  }
+  lost.map = std::make_unique<Atlas>(std::move(corridor));
+  lost.filter.speed = 1.;
+  lost.process(.1, parallel, {}, {}, 0);
+  require(lost.unsupported_axis && !lost.good && lost.filter.pose.t.isZero(),
+          "weak coasting");
+  lost.process(.1, parallel, .1, {}, 0);
+  require(!lost.unsupported_axis && lost.good, "wheel recovery");
   auto copy = m->grid.cells;
   Engine e({});
   e.atlas = m;
@@ -31,6 +57,27 @@ int main(int argc, char **argv) {
             << std::endl;
   require(e.state == "TRACKING" && e.pose().near(truth, .04, .025), "soft");
   require(!e.process(.1, s), "timestamp");
+  Engine wide({});
+  wide.atlas = m;
+  wide.reset(truth, Mode::Global);
+  wide.pending = std::async(std::launch::async, [&] {
+    return std::vector<Fit>{m->check(truth, s, V::Zero())};
+  });
+  wide.pending.wait();
+  wide.process(0, s);
+  require(!wide.hypotheses.tracks.empty() && wide.hypotheses.tracks[0].age == 1,
+          "global double count");
+  for (int i = 1; i < 5; i++)
+    wide.process(.1 * i, s, 0., 0.);
+  require(!wide.confirmed, "premature lock");
+  wide.process(.5, s, 0., 0.);
+  require(wide.confirmed, "six distinct observations");
+  wide.process(1.5, s, 0., 0.);
+  require(!wide.confirmed && wide.mode == Mode::Recovery, "recovery gap");
+  wide.reset(truth, Mode::Soft);
+  wide.process(2.5, s, 0., 0.);
+  require(wide.mode == Mode::Soft && !wide.pending.valid(),
+          "manual window lost");
   e.reset(truth, Mode::Hard);
   e.process(2, s);
   require(e.state == "HARD_LOCAL" && e.score == -1, "hard");
@@ -109,7 +156,11 @@ int main(int argc, char **argv) {
   require(reloaded.w == g.render().w, "snapshot");
   fs::remove_all(path);
   std::cout << "PASS simulation\n";
-  if (argc == 3) {
+  if (argc == 3 || argc == 4) {
+    std::ifstream optimized;
+    if (argc == 4)
+      optimized.open(argv[3]);
+    int optimized_close = 0;
     Atlas site(Grid::load(argv[1]));
     std::ifstream in(argv[2]);
     std::string row;
@@ -123,6 +174,10 @@ int main(int argc, char **argv) {
       std::istringstream r(row);
       Pose p;
       r >> p.t.x() >> p.t.y() >> p.a;
+      Pose opt;
+      if (argc == 4)
+        require(bool(optimized >> opt.t.x() >> opt.t.y() >> opt.a),
+                "missing optimized pose");
       Scan scan;
       V v;
       while (r >> v.x() >> v.y())
@@ -162,6 +217,11 @@ int main(int argc, char **argv) {
           std::cout << "lock " << n << " error " << (result->t - p.t).norm()
                     << " score " << multi.tracks[0].fit.score << " evidence "
                     << multi.tracks[0].evidence << " gap " << multi.gap << "\n";
+          if (argc == 4) {
+            std::cout << "optimized_error_m " << (result->t - opt.t).norm()
+                      << " reference_delta_m " << (p.t - opt.t).norm() << "\n";
+            optimized_close += result->near(opt, .1, .05);
+          }
           done = true;
           ++locked;
           close += result->near(p, .1, .05);
@@ -171,6 +231,11 @@ int main(int argc, char **argv) {
     }
     std::cout << "six-node groups " << n / 6 << " locked " << locked
               << " close " << close << "\n";
+    if (argc == 4) {
+      require((optimized >> std::ws).eof(), "extra optimized poses");
+      std::cout << "optimized_close " << optimized_close << "/" << locked
+                << "\n";
+    }
     require(n > 0, "empty replay");
     std::sort(ms.begin(), ms.end());
     std::cout << "nodes " << n << " candidate " << accepted << " close " << good
