@@ -216,6 +216,7 @@ struct Node : rclcpp::Node {
         << (e->hypotheses.tracks.empty()
                 ? -1.
                 : e->hypotheses.tracks.front().probability)
+        << ",\"graph_backend\":\"" << Graph::backend << "\""
         << ",\"rejected_constraints\":" << e->graph.rejected
         << ",\"max_edge_ratio\":" << e->graph.last_max_ratio
         << ",\"scan_motion_used\":" << e->local.used_scan_motion

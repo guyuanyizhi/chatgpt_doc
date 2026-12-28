@@ -1,4 +1,5 @@
 #pragma once
+#include "incremental.hpp"
 #include "match.hpp"
 #include <Eigen/Sparse>
 namespace senad {
@@ -7,11 +8,21 @@ struct Graph {
     Pose local, p;
     Scan s;
   };
-  struct Edge {
-    int i, j;
-    Pose z;
-    bool loop;
-  };
+  using Edge = Constraint;
+#ifdef SENAD_ISAM2
+  Incremental incremental;
+  static constexpr const char *backend = "isam2";
+#else
+  static constexpr const char *backend = "sparse";
+#endif
+  void discardLastEdge() {
+    edges.pop_back();
+#ifdef SENAD_ISAM2
+    // A rejected factor may already have changed the Bayes tree.
+    // Rebuild lazily from only the committed edges on the next solve.
+    incremental.clear();
+#endif
+  }
   std::vector<Node> nodes;
   std::vector<Edge> edges;
   V laser = V::Zero();
@@ -28,6 +39,21 @@ struct Graph {
   Pose relative(int i, int j) const { return nodes[i].p.inv() * nodes[j].p; }
   // Incremental active set. Older nodes stay fixed except at loop closure.
   bool solve(int first) {
+#ifdef SENAD_ISAM2
+    (void)first;
+    std::vector<Pose> values;
+    for (auto &n : nodes)
+      values.push_back(n.p);
+    if (!incremental.update(values, edges))
+      return false;
+    for (size_t i = 0; i < nodes.size(); ++i)
+      nodes[i].p = values[i];
+    return validate();
+#else
+    return solveSparse(first);
+#endif
+  }
+  bool solveSparse(int first) {
     using Triplet = Eigen::Triplet<double>;
     first = std::max(1, first);
     int n = 3 * (int(nodes.size()) - first);
@@ -84,6 +110,9 @@ struct Graph {
       if (dx.norm() < 1e-6)
         break;
     }
+    return validate();
+  }
+  bool validate() {
     last_max_ratio = 0;
     for (const auto &e : edges) {
       const double ratio = errorRatio(relative(e.i, e.j), e.z, e.loop);
@@ -114,7 +143,7 @@ struct Graph {
       if (held.valid() && held.score >= .7)
         return true;
     }
-    edges.pop_back();
+    discardLastEdge();
     for (size_t k = 0; k < nodes.size(); k++)
       nodes[k].p = backup[k];
     ++rejected;
@@ -140,13 +169,18 @@ struct Graph {
       auto f = anchor.check(nodes[j].p, s, laser);
       if (f.valid() && !f.weak() && f.score > .73 &&
           nodes[j].p.near(f.p, .08, .05)) {
+#ifdef SENAD_ISAM2
+        // Incremental relinearization can affect nodes outside the window.
+        int first = 1;
+#else
         int first = std::max(1, j - 7);
+#endif
         std::vector<Pose> old;
         for (int k = first; k <= j; ++k)
           old.push_back(nodes[k].p);
         edges.push_back({i, j, nodes[i].p.inv() * f.p, false});
         if (!solve(first)) {
-          edges.pop_back();
+          discardLastEdge();
           for (int k = first; k <= j; ++k)
             nodes[k].p = old[k - first];
           ++rejected;

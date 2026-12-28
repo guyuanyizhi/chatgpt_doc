@@ -206,7 +206,13 @@ int main(int argc, char **argv) {
   require(!g.propose(0, 5, {{-1, 0}, 0}) &&
               g.nodes.back().p.near(end, 1e-9, 1e-9),
           "rollback");
+#ifdef SENAD_ISAM2
+  require(g.incremental.factors() == 0, "rejected edge left in iSAM2");
+#endif
   require(g.propose(0, 5, {{1.47, 0}, 0}), "loop");
+#ifdef SENAD_ISAM2
+  require(g.incremental.factors() == g.edges.size(), "factor count");
+#endif
   auto path =
       fs::temp_directory_path() /
       ("senad-" +
@@ -219,6 +225,12 @@ int main(int argc, char **argv) {
   require(restored.render().cells == g.render().cells &&
               restored.edges.size() == g.edges.size(),
           "session round trip");
+#ifdef SENAD_ISAM2
+  require(restored.incremental.factors() == 0, "unexpected cache");
+  require(restored.propose(1, 5, restored.relative(1, 5)) &&
+              restored.incremental.factors() == restored.edges.size(),
+          "restore graph into iSAM2");
+#endif
   bool rejected = false;
   try {
     Graph::load(path, {{.1, 0}, 0});

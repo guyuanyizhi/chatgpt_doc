@@ -86,7 +86,7 @@ global 使用保存后的位姿，local_diagnostic 只使用子图局部位姿�
 | 重定位 | 区域粗搜、鲁棒精配准、多候选跨帧、全图异步搜索、歧义保护 | 有限候选会漏检。全图逐格粗搜在大仓库可能很慢 |
 | 运动 | 五维平面误差状态滤波、扫描内匀速补偿、弱方向信息约束、局部滚动窗口 | 无双雷达、加速度积分、轮径在线标定或完整三维惯导 |
 | 变化 | 端点变化计数、多视角判据、临时点过滤、失锁恢复 | 仅过滤部分局部建图点。没有语义分类、长期变化图持久化或自动更新基准图 |
-| 后端 | 八位姿活动窗口、候选回环双帧验证、稀疏图求解、残差回滚、快照版本 | 近邻回环，非 iSAM2。大图渲染和回环可能阻塞，尚无长期大图测试 |
+| 后端 | 八位姿活动窗口、候选回环双帧验证、稀疏图求解、残差回滚、快照版本 | 近邻回环，默认稀疏滑窗，可选 iSAM2。大图渲染和回环可能阻塞，尚无长期大图测试 |
 | 集成 | ROS 2 Jazzy 编译、CTest、模拟消息、地图保存和加载、硬软切换、全图恢复、断流、TF、启动和监测 | 未做 Nav2 路径闭环、Orin 负载、实车定位、七天连续运行 |
 
 100 条模拟轨迹共 4500 帧，3700 帧为 TRACKING。每条均进入跟踪。跟踪帧中没有超过 10 cm 或 0.05 rad 的样本。跟踪帧平移 P95 约 1.86 mm、角度 P95 约 0.066°。首次跟踪 P95 为 1 s，云端 x86 容器处理时间 P95 为 7.94 ms。扫描来自同一个栅格模型，带确定性扰动和局部遮挡。不能推算实车误定位率或 Orin 耗时。
@@ -141,7 +141,7 @@ ros2 topic echo /senad/status
 - 不同时指定 map_yaml。只有带 SENAD2D 版本 1 的 session.txt 可续建。老 PGM、graph.txt 和 Cartographer pbstream 不能直接续建。只加载可信本机快照。
 - 尾部最多 12 个关键帧重建局部图。VERIFY_RESUME 期间暂停写图、保存和位姿 TF 输出。车辆保持静止，等待 resume_hits 达到 6 且状态变为 MAPPING。每次观测要求分数至少 0.75，接近末关键帧（18 cm、0.12 rad），相互一致且几何不退化。传感器缺失时无法仅凭轮速确认停车，重复结构仍可能误匹配。
 - 如果停在两帧之间或离开原位置，可能无法确认。请不要据此自动驾驶。该模式不支持任意位置续建。新地图从恢复的关键帧继续追加，另存为新版本。
-- 图和数据集分开保留的设计参考 [SLAM Toolbox](https://github.com/SteveMacenski/slam_toolbox/blob/4d85ed7d7e3b6675c294914134eafa49f6c072a5/slam_toolbox/include/slam_toolbox/serialization.hpp#L42-L64)。归档采用本项目自己的文本格式。对照过 [GTSAM iSAM2](https://github.com/borglab/gtsam/blob/develop/gtsam/nonlinear/ISAM2.h)，当前仍是滑窗和回环稀疏求解，没有切换到 iSAM2。
+- 图和数据集分开保留的设计参考 [SLAM Toolbox](https://github.com/SteveMacenski/slam_toolbox/blob/4d85ed7d7e3b6675c294914134eafa49f6c072a5/slam_toolbox/include/slam_toolbox/serialization.hpp#L42-L64)。归档采用本项目自己的文本格式。对照过 [GTSAM iSAM2](https://github.com/borglab/gtsam/blob/develop/gtsam/nonlinear/ISAM2.h)，默认仍是滑窗和回环稀疏求解，可选 iSAM2。
 
 ## 无轮速时的运动初值
 
@@ -155,3 +155,53 @@ done
 ```
 
 dropout 在第 10 至 34 帧（从 0 开始）移除轮速并保留陀螺仪，laser 全程移除两者。模拟器用同一张栅格图生成观测，不能推断实车精度。
+
+## 可选 GTSAM iSAM2 后端
+
+仅影响建图阶段的约束优化。默认 WITH_ISAM2=OFF，保留现有稀疏求解器。ROS 2 Jazzy 使用 ros-jazzy-gtsam，编译时要能找到 GTSAM、Boost 和 TBB。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+MAKEFLAGS=-j1 colcon build --packages-select senad_slam --cmake-args -DCMAKE_BUILD_TYPE=Release -DWITH_ISAM2=ON
+source install/setup.bash
+ctest --test-dir build/senad_slam --output-on-failure
+ros2 topic echo /senad/status
+```
+
+启动节点后检查 graph_backend，取值 isam2 或 sparse。切回时显式传 -DWITH_ISAM2=OFF 再编译。两种后端共享 session.txt。首次需要优化时根据已提交的节点、边构建贝叶斯树，后续更新只提交新变量和新因子。依然沿用原有的触发时机，仅出现里程计边时延迟到下一次优化。回环后追加四次重线性化更新机会。每次读取全量估计并检查所有边，因此并非恒定耗时。拒绝新增约束时恢复所有受影响位姿、丢弃求解缓存，下次求解从保留下来的图重建。历史会话只存图和激光，不存求解器内部对象。
+
+## 可复现的开源对照
+
+以下命令分别在已安装相应依赖的环境执行。两个程序将结果作为 CSV 写入标准输出。例子假设位于工作空间根目录。
+
+```bash
+cmake -S src/senad_slam -B build/graph-eval -DWITH_ROS=OFF -DWITH_ISAM2=ON -DWITH_GRAPH_COMPARE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/graph-eval --target compare_graph
+OPENBLAS_NUM_THREADS=1 build/graph-eval/compare_graph
+
+# 单独使用上游 Cartographer 的安装前缀，避免误链接本仓库改造版
+cmake -S src/senad_slam -B build/scan-eval -DWITH_ROS=OFF -DWITH_SCAN_COMPARE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/scan-eval --target compare_scan
+build/scan-eval/compare_scan audit/global.yaml audit/scans.txt audit/optimized.txt
+```
+
+### 后端求解对照
+
+比较现有八位姿滑窗（回环时全图）、[GTSAM](https://github.com/borglab/gtsam) 4.2.0 iSAM2 和 [Ceres](https://github.com/ceres-solver/ceres-solver) 2.2.0 全图批量求解。12 个种子，从 2026 开始。每条模拟轨迹绕圈三周，共 241 个位姿。三种方法接收完全相同的里程计、短程边和回环，位置与角度相对权重一致，回环使用 Cauchy 损失。三种方法的位姿参数化、重线性化和求解范围不同。每 4 帧更新一次，计时包含构建求解问题、取出估计及残差检查。失败检查数不为零时程序返回非零。独立跑三次，取各统计量中位数。
+
+| 后端 | 更新次数 / 轮 | 更新中位 ms | 更新 P95 ms | 回环 P95 ms | 终点时全轨迹位置 RMSE 中位 mm |
+|---|---:|---:|---:|---:|---:|
+| Senad 稀疏 | 720 | 0.058 | 0.879 | 1.085 | 18.05 |
+| GTSAM iSAM2 | 720 | 0.198 | 1.306 | 1.715 | 18.03 |
+| Ceres 批量 | 720 | 0.420 | 0.828 | 0.976 | 18.11 |
+
+### 单帧匹配对照
+
+[上游 Cartographer](https://github.com/cartographer-project/cartographer/tree/877157a0d91788a7700221d87232d412cb3c1ef4/cartographer/mapping/internal/2d/scan_matching) 的实时相关搜索、相关搜索辅助代码、Ceres 精配准和占用残差源文件直接编译，链接已有的 Cartographer 基础栅格、传感器、求解选项和消息库。两边使用同一 PGM、120 帧、同一 20 cm 和 0.15 rad 扰动，关闭冲突层。搜索窗参数 0.35 m、0.52 rad。上游按方形窗口采样，Senad 用圆形窗口。两者最后均检查圆形窗口，并通过同一 Senad 验证器。上游使用默认匹配权重和单一峰值，Senad 用多峰候选。耗时包括验证，排除读图和转换点云。只比较单帧匹配，不运行两套完整 SLAM。
+
+| 匹配器 | 接受 / 120 | 局部参考达标 | 后端参考达标 | 单帧 P95 ms |
+|---|---:|---:|---:|---:|
+| Senad | 68 | 48 | 13 | 3.10 |
+| Cartographer RTCSM + Ceres | 59 | 47 | 13 | 44.00 |
+
+达标要求通过验证且与指定参考相差不超过 10 cm 和 0.05 rad。两种参考都不是独立真值。云端 x86 上使用 GCC -O2，不能推断 Orin 上的耗时。现场扫描及地图未公开，复现同一数据集需要原始单轨迹 pbstream。
