@@ -215,7 +215,46 @@ int main(int argc, char **argv) {
   g.save(path);
   auto reloaded = Grid::load(path / "map.yaml");
   require(reloaded.w == g.render().w, "snapshot");
+  auto restored = Graph::load(path, {});
+  require(restored.render().cells == g.render().cells &&
+              restored.edges.size() == g.edges.size(),
+          "session round trip");
+  bool rejected = false;
+  try {
+    Graph::load(path, {{.1, 0}, 0});
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  require(rejected, "extrinsics mismatch");
+  std::ofstream(path / "session.txt", std::ios::trunc) << "SENAD2D 1";
+  rejected = false;
+  try {
+    Graph::load(path, {});
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  require(rejected, "truncated state");
   fs::remove_all(path);
+  Engine first({});
+  first.process(0, s);
+  first.graph.save(path);
+  Engine second({});
+  second.resume(path);
+  for (int i = 0; i < 8; i++)
+    second.process(.1 * i, s, .2, 0.);
+  require(second.resuming && second.graph.nodes.size() == 1, "moving resume");
+  for (int i = 8; i < 14; i++)
+    second.process(.1 * i, s, 0., 0.);
+  require(!second.resuming, "resume gate");
+  for (int i = 1; i <= 20; i++)
+    second.process(1.3 + .1 * i, m->grid.simulate(truth * step(.2, 0, .1 * i)),
+                   .2, 0.);
+  require(second.graph.nodes.size() > 1, "append after resume");
+  fs::remove_all(path);
+  Pose motion{{.06, .01}, .018};
+  auto odom = scanMotion(s, m->grid.simulate(truth * motion), {});
+  require(odom && odom->near(motion, .03, .02), "laser increment");
+  require(!scanMotion(parallel, parallel, {}), "corridor laser inversion");
   std::cout << "PASS simulation\n";
   if (argc == 3 || argc == 4) {
     std::ifstream optimized;

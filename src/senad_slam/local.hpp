@@ -1,4 +1,5 @@
 #pragma once
+#include "flow.hpp"
 #include "match.hpp"
 namespace senad {
 // Planar nominal pose with additive error [dx,dy,dtheta,dv,gyro bias].
@@ -64,6 +65,8 @@ struct Local {
   std::deque<std::pair<Pose, Scan>> window;
   std::unique_ptr<Atlas> map;
   V laser = V::Zero();
+  Scan previous_scan;
+  bool used_scan_motion = false;
   bool good = false;
   bool unsupported_axis = false;
   void update(const Scan &s) {
@@ -87,12 +90,27 @@ struct Local {
     if (!v && !good)
       filter.speed = 0;
     filter.predict(dt, v, gyro, wz);
+    used_scan_motion = false;
     if (map && good) {
       auto fit = map->check(filter.pose, raw, laser);
+      if (!v && dt > 0 && dt <= .25 && !previous_scan.empty()) {
+        auto motion = scanMotion(previous_scan, raw, prior.inv() * filter.pose);
+        if (motion && motion->t.norm() <= 2. * dt + .03 &&
+            (!gyro || std::abs(wrap(motion->a - filter.omega * dt)) < .05)) {
+          auto candidate = map->check(prior * (*motion), raw, laser);
+          if (candidate.valid() && !candidate.weak() &&
+              candidate.score > fit.score + .005 &&
+              candidate.p.near(prior * (*motion), .08, .05)) {
+            fit = candidate;
+            used_scan_motion = true;
+          }
+        }
+      }
       unsupported_axis = fit.weak() && (!v || filter.slip);
       if (unsupported_axis) {
         // Coasting along an unobservable corridor is not a measurement.
         // Do not insert a keyframe or certify a global fix from this scan.
+        previous_scan.clear();
         filter.weak = true;
         filter.local_score = fit.score;
         filter.pose.t = prior.t;
@@ -106,6 +124,10 @@ struct Local {
         filter.speed = 0;
       }
     }
+    if (good)
+      previous_scan = raw;
+    else
+      previous_scan.clear();
   }
 };
 // Returns are expressed in base coordinates at the last beam.

@@ -15,6 +15,7 @@ struct Graph {
   std::vector<Node> nodes;
   std::vector<Edge> edges;
   V laser = V::Zero();
+  double laser_yaw = 0;
   int rejected = 0;
   double last_max_ratio = 0;
   // Joint translation/yaw residual in units of the existing edge limits.
@@ -197,6 +198,82 @@ struct Graph {
       g.insert(n.p, n.s, laser);
     return g;
   }
+  // The raster and graph.txt are views. This versioned file retains
+  // the measurements required to construct new constraints after restart.
+  void writeState(fs::path file) const {
+    std::ofstream out(file);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out << std::setprecision(17) << "SENAD2D 1 " << laser.x() << " "
+        << laser.y() << " " << laser_yaw << " " << nodes.size() << " "
+        << edges.size() << "\n";
+    auto pose = [&](Pose p) {
+      out << p.t.x() << " " << p.t.y() << " " << p.a << " ";
+    };
+    for (auto &n : nodes) {
+      pose(n.local);
+      pose(n.p);
+      out << n.s.size();
+      for (auto &v : n.s)
+        out << " " << v.x() << " " << v.y();
+      out << "\n";
+    }
+    for (auto &e : edges) {
+      out << e.i << " " << e.j << " " << e.loop << " ";
+      pose(e.z);
+      out << "\n";
+    }
+    out << "END\n";
+    out.close();
+  }
+  static Graph load(fs::path dir, Pose extrinsic) {
+    std::ifstream in(dir / "session.txt");
+    Graph g;
+    size_t n = 0, m = 0;
+    std::string tag;
+    int version = 0;
+    auto check = [](bool ok) {
+      if (!ok)
+        throw std::runtime_error(
+            "invalid session or different laser extrinsics");
+    };
+    auto readPose = [&]() {
+      Pose p;
+      check(bool(in >> p.t.x() >> p.t.y() >> p.a) && p.t.allFinite() &&
+            p.t.norm() < 1e5 && std::isfinite(p.a));
+      return p;
+    };
+    check(bool(in >> tag >> version) && tag == "SENAD2D" && version == 1);
+    auto sensor = readPose();
+    check(sensor.near(extrinsic, 1e-6, 1e-6));
+    g.laser = sensor.t;
+    g.laser_yaw = sensor.a;
+    check(bool(in >> n >> m) && n > 0 && n <= 1000000 && m >= n - 1 &&
+          m <= 4 * n);
+    for (size_t i = 0; i < n; i++) {
+      Pose l = readPose(), p = readPose();
+      size_t count;
+      check(bool(in >> count) && count >= 20 && count <= 4096);
+      Scan points(count);
+      for (auto &v : points)
+        check(bool(in >> v.x() >> v.y()) && v.allFinite() && v.norm() < 100);
+      g.nodes.push_back({l, p, std::move(points)});
+    }
+    std::vector<bool> connected(n);
+    for (size_t k = 0; k < m; k++) {
+      int i, j;
+      bool loop;
+      check(bool(in >> i >> j >> loop) && i >= 0 && j > i && size_t(j) < n);
+      Pose z = readPose();
+      check(errorRatio(g.relative(i, j), z, loop) <= 1.000001);
+      if (!loop && j == i + 1)
+        connected[j] = true;
+      g.edges.push_back({i, j, z, loop});
+    }
+    check(std::all_of(connected.begin() + 1, connected.end(),
+                      [](bool v) { return v; }));
+    check(bool(in >> tag) && tag == "END" && (in >> std::ws).eof());
+    return g;
+  }
   void save(fs::path dir) const {
     // The published and saved poses are identical. Never optimize during I/O.
     if (nodes.empty() || fs::exists(dir))
@@ -216,6 +293,7 @@ struct Graph {
         out << "e " << e.i << " " << e.j << " " << e.z.t.transpose() << " "
             << e.z.a << " " << e.loop << "\n";
       out.close();
+      writeState(temp / "session.txt");
       Grid::load(temp / "map.yaml");
       fs::rename(temp, dir);
     } catch (...) {

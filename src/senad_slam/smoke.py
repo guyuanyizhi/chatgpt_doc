@@ -86,10 +86,11 @@ def click():
 
 with tempfile.TemporaryDirectory() as root:
     ref = ""
-    for mapping in [True, False]:
+    for mode in ["mapping", "resume", "localize"]:
+        mapping = mode == "mapping"
         states.clear()
         proc = subprocess.Popen(["senad_node", "--ros-args", "-p", "save_root:="+root] +
-                                ([] if mapping else ["-p", "map_yaml:="+ref]))
+                                ([] if mapping else ["-p", "resume_dir:="+str(Path(ref).parent)] if mode == "resume" else ["-p", "map_yaml:="+ref]))
         try:
             wait(lambda: scan.get_subscription_count() and seed.get_subscription_count())
             if mapping:
@@ -105,6 +106,15 @@ with tempfile.TemporaryDirectory() as root:
                     header + b"255\n" + bytes([0]) + bytes([254])*(len(pixels)-1))
                 with open(ref, "a") as out:
                     out.write("conflict_image: quality.pgm\n")
+            elif mode == "resume":
+                feed(3)
+                assert "VERIFY_RESUME" in states and "MAPPING" not in states
+                assert not service("save").success
+                feed(7)
+                wait(lambda: "MAPPING" in states)
+                again = service("save")
+                assert again.success
+                assert Path(again.message,"map.pgm").read_bytes() == image
             else:
                 click()
                 feed(16)

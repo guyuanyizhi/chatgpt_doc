@@ -20,6 +20,10 @@ int main(int argc, char **argv) {
   auto m = std::make_shared<Atlas>(std::move(g));
   int runs = argc > 1 ? std::stoi(argv[1]) : 32;
   int locked = 0, false_lock = 0;
+  int used = 0;
+  const std::string mode = argc > 2 ? argv[2] : "normal";
+  if (mode != "normal" && mode != "dropout" && mode != "laser")
+    return 2;
   std::vector<double> elapsed, err, heading, latency;
   for (int i = 0; i < runs; ++i) {
     Engine e({});
@@ -46,7 +50,13 @@ int main(int argc, char **argv) {
           v *= .65;
       }
       auto begin = std::chrono::steady_clock::now();
-      e.process(t, s, .162, .081);
+      if (mode == "laser")
+        e.process(t, s);
+      else if (mode == "dropout" && j >= 10 && j < 35)
+        e.process(t, s, {}, .081);
+      else
+        e.process(t, s, .162, .081);
+      used += e.local.used_scan_motion;
       elapsed.push_back(std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - begin)
                             .count());
@@ -63,8 +73,9 @@ int main(int argc, char **argv) {
     locked += seen;
     false_lock += wrong;
   }
-  std::cout << "runs=" << runs << " tracked_runs=" << locked
-            << " wrong_runs=" << false_lock << " tracked_frames=" << err.size()
+  std::cout << "mode=" << mode << " scan_seeds=" << used << " runs=" << runs
+            << " tracked_runs=" << locked << " wrong_runs=" << false_lock
+            << " tracked_frames=" << err.size()
             << " total_frames=" << elapsed.size() << " p95_error_m=" << p95(err)
             << " p95_yaw_deg=" << p95(heading) << " p95_lock_s=" << p95(latency)
             << " p95_process_ms=" << p95(elapsed) << std::endl;

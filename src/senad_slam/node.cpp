@@ -68,6 +68,9 @@ struct Node : rclcpp::Node {
   std::string path, frame;
   Node() : rclcpp::Node("senad_slam"), tf(*this) {
     auto ref = declare_parameter<std::string>("map_yaml", "");
+    auto session = declare_parameter<std::string>("resume_dir", "");
+    if (!session.empty() && !ref.empty())
+      throw std::runtime_error("choose map_yaml or resume_dir");
     path = declare_parameter<std::string>("save_root", "/tmp");
     frame = declare_parameter<std::string>("laser_frame", "laser");
     e = std::make_unique<Engine>(Pose{
@@ -82,8 +85,13 @@ struct Node : rclcpp::Node {
         conflicts = create_publisher<Map>("senad/map_conflicts",
                                           rclcpp::QoS(1).transient_local());
       publish(e->atlas->grid);
-    } else
+    } else {
+      if (!session.empty()) {
+        e->resume(session);
+        publish(e->graph.render());
+      }
       started = true;
+    }
     auto qos = rclcpp::SensorDataQoS();
     wheel = create_subscription<Odom>(
         "wheel_odom", qos, [this](Odom::ConstSharedPtr m) {
@@ -135,6 +143,8 @@ struct Node : rclcpp::Node {
         "senad/save",
         [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
           try {
+            if (e->resuming)
+              throw std::runtime_error("resume still unverified");
             if (e->atlas)
               throw std::runtime_error("localization is read-only");
             auto out =
@@ -208,6 +218,8 @@ struct Node : rclcpp::Node {
                 : e->hypotheses.tracks.front().probability)
         << ",\"rejected_constraints\":" << e->graph.rejected
         << ",\"max_edge_ratio\":" << e->graph.last_max_ratio
+        << ",\"scan_motion_used\":" << e->local.used_scan_motion
+        << ",\"resume_hits\":" << e->resume_hits
         << ",\"local_score\":" << e->local.filter.local_score
         << ",\"blocked\":" << e->blocked << ",\"gap\":" << e->hypotheses.gap
         << ",\"tracks\":" << e->hypotheses.tracks.size()
@@ -243,6 +255,10 @@ struct Node : rclcpp::Node {
     if (!e->process(t, s, wheel_ok ? std::optional<double>(v) : std::nullopt,
                     gyro_ok ? std::optional<double>(g) : std::nullopt, wz))
       return;
+    if (e->resuming) {
+      report(e->state);
+      return;
+    }
     rclcpp::Time stamp(int64_t(t * 1e9), RCL_ROS_TIME);
     auto &f = e->local.filter;
     send(e->offset, "map", "odom", stamp);

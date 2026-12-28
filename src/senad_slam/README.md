@@ -40,7 +40,7 @@ ros2 run senad_slam senad_node --ros-args -p save_root:=/tmp
 ros2 service call /senad/save std_srvs/srv/Trigger '{}'
 ```
 
-每次生成独立版本目录，包含 map.pgm、map.yaml、graph.txt。使用已提交位姿快照，保存不触发优化。图文件是诊断记录，尚不支持从图文件恢复建图。单线程保存会暂时占用回调，勿在运动时保存。停止建图节点后启动定位。
+每次生成独立版本目录，包含 map.pgm、map.yaml、graph.txt、session.txt。使用已提交位姿快照，保存不触发优化。graph.txt 仅供诊断，session.txt 保留续建需要的关键帧、点云、位姿、约束和激光外参。单线程保存会暂时占用回调，勿在运动时保存。停止建图节点后启动定位。
 
 ```bash
 ros2 launch senad_slam navigation.launch.py map_yaml:=/absolute/path/map.yaml
@@ -128,3 +128,30 @@ global 使用保存后的位姿，local_diagnostic 只使用子图局部位姿�
 | max_edge_ratio | 最近一次完成残差检查的最大联合范数，包括已回滚的尝试，默认 0 |
 
 旧图对照时可复制 global.yaml 到同一目录，删除副本中的 conflict_image 一行，使用同一份 scans.txt 和 optimized.txt 分别回放。先前提取的 PGM 不需要改写。保留原始文件，避免混用不同版本的冲突图。
+
+## 原地重启后继续建图
+
+停车后用 /senad/save 保存。关闭原进程，保持车辆在最后一个关键帧附近，使用同一雷达、同一外参和上次保存的目录启动。请将示例目录和雷达配置替换为实车值。
+
+```bash
+ros2 run senad_slam senad_node --ros-args -p resume_dir:=/tmp/map-版本号 -p save_root:=/tmp
+ros2 topic echo /senad/status
+```
+
+- 不同时指定 map_yaml。只有带 SENAD2D 版本 1 的 session.txt 可续建。老 PGM、graph.txt 和 Cartographer pbstream 不能直接续建。只加载可信本机快照。
+- 尾部最多 12 个关键帧重建局部图。VERIFY_RESUME 期间暂停写图、保存和位姿 TF 输出。车辆保持静止，等待 resume_hits 达到 6 且状态变为 MAPPING。每次观测要求分数至少 0.75，接近末关键帧（18 cm、0.12 rad），相互一致且几何不退化。传感器缺失时无法仅凭轮速确认停车，重复结构仍可能误匹配。
+- 如果停在两帧之间或离开原位置，可能无法确认。请不要据此自动驾驶。该模式不支持任意位置续建。新地图从恢复的关键帧继续追加，另存为新版本。
+- 图和数据集分开保留的设计参考 [SLAM Toolbox](https://github.com/SteveMacenski/slam_toolbox/blob/4d85ed7d7e3b6675c294914134eafa49f6c072a5/slam_toolbox/include/slam_toolbox/serialization.hpp#L42-L64)。归档采用本项目自己的文本格式。对照过 [GTSAM iSAM2](https://github.com/borglab/gtsam/blob/develop/gtsam/nonlinear/ISAM2.h)，当前仍是滑窗和回环稀疏求解，没有切换到 iSAM2。
+
+## 无轮速时的运动初值
+
+参考 [RF2O 的迭代重加权思想](https://github.com/MAPIRlab/rf2o_laser_odometry/blob/ros2/src/CLaserOdometry2D.cpp#L652-L730)。这里自行实现相邻有序扫描的点到线估计，没有移植 RF2O 的多尺度距离流求解器。无有效轮速、帧间隔不超过 0.25 s 时才尝试。通过几何和运动约束后，局部地图复查的候选分数还需比原始初值提高超过 0.005。scan_motion_used 表示本帧选用这个候选，不代表最终全局定位成功。
+
+```bash
+cmake --build build/senad_slam --target senad_benchmark
+for mode in normal dropout laser; do
+  build/senad_slam/senad_benchmark 100 "$mode"
+done
+```
+
+dropout 在第 10 至 34 帧（从 0 开始）移除轮速并保留陀螺仪，laser 全程移除两者。模拟器用同一张栅格图生成观测，不能推断实车精度。

@@ -23,6 +23,27 @@ struct Engine {
   std::future<std::vector<Fit>> pending;
   explicit Engine(Pose sensor) : sensor(sensor) {
     graph.laser = local.laser = sensor.t;
+    graph.laser_yaw = sensor.a;
+  }
+  bool resuming = false;
+  int resume_hits = 0;
+  Pose resume_candidate;
+  void resume(fs::path dir) {
+    if (last >= 0 || atlas || !graph.nodes.empty())
+      throw std::logic_error("resume requires fresh engine");
+    auto restored = Graph::load(dir, sensor);
+    const auto &tail = restored.nodes.back();
+    local.filter.pose = tail.local;
+    offset = tail.p * tail.local.inv();
+    local.good = true;
+    for (size_t k = restored.nodes.size() > 12 ? restored.nodes.size() - 12 : 0;
+         k < restored.nodes.size(); ++k) {
+      local.filter.pose = restored.nodes[k].local;
+      local.update(restored.nodes[k].s);
+    }
+    graph = std::move(restored);
+    state = "VERIFY_RESUME";
+    resuming = true;
   }
   Pose sensor;
   ~Engine() {
@@ -97,6 +118,33 @@ struct Engine {
         // An unverified manual click must not escalate to full-map search.
         reset(pose(), confirmed ? Mode::Recovery : mode);
       }
+    }
+    if (resuming) {
+      state = "VERIFY_RESUME";
+      if (dt == 0)
+        resume_hits = 0;
+      if (s.size() < 36 || (v && std::abs(*v) > .03) ||
+          (gyro && std::abs(*gyro) > .05) || std::abs(wz) > .05) {
+        resume_hits = 0;
+        return true;
+      }
+      auto seed = graph.nodes.back().local;
+      auto fit = local.map->check(seed, s, sensor.t);
+      if (!fit.valid() || fit.score < .75 || fit.weak() ||
+          !seed.near(fit.p, .18, .12)) {
+        resume_hits = 0;
+        return true;
+      }
+      if (!resume_hits || !resume_candidate.near(fit.p, .04, .03)) {
+        resume_candidate = fit.p;
+        resume_hits = 0;
+      }
+      if (++resume_hits >= 6) {
+        local.filter.pose = fit.p;
+        resuming = false;
+        state = "MAPPING";
+      }
+      return true;
     }
     auto prev = local.filter.pose;
     local.process(dt, s, v, gyro, wz);
