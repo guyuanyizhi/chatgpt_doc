@@ -177,7 +177,64 @@ struct Atlas {
     return out;
   }
 };
+struct JointWindow {
+  struct View {
+    Pose local;
+    Scan points;
+  };
+  std::deque<View> views;
+  void add(Pose q, const Scan &s) {
+    if (s.size() < 20 ||
+        (!views.empty() && q.near(views.back().local, .06, .06)))
+      return;
+    if (views.size() == 4)
+      views.pop_front();
+    views.push_back({q, s});
+  }
+  std::optional<Fit> improve(const Atlas &m, const Fit &base, Pose q,
+                             const Scan &s, V laser) const {
+    std::vector<const View *> past;
+    for (const auto &v : views)
+      if (!q.near(v.local, .06, .06) && q.near(v.local, 1., .8))
+        past.push_back(&v);
+    if (past.size() < 2)
+      return {};
+    Scan cloud;
+    auto append = [&](Pose rel, const Scan &scan) {
+      size_t n = std::min<size_t>(160, scan.size());
+      for (size_t i = 0; i < n; i++)
+        cloud.push_back(rel.apply(scan[i * scan.size() / n]));
+    };
+    append({}, s);
+    for (auto v : past)
+      append(q.inv() * v->local, v->points);
+    auto candidate = refine(m.fine, base.p, cloud, &m.grid);
+    if (!base.p.near(candidate.p, .06, .035) || candidate.weak())
+      return {};
+    // Each ray starts at its own acquisition pose.
+    verify(candidate, m.grid, m.fine, s, laser);
+    if (!candidate.valid() || candidate.score + .02 < base.score)
+      return {};
+    double gain = candidate.log_likelihood - base.log_likelihood;
+    for (auto v : past) {
+      auto rel = q.inv() * v->local;
+      Fit old, next;
+      old.p = base.p * rel;
+      next.p = candidate.p * rel;
+      verify(old, m.grid, m.fine, v->points, laser);
+      verify(next, m.grid, m.fine, v->points, laser);
+      if (!next.valid() || next.score + .02 < old.score)
+        return {};
+      gain += next.log_likelihood - old.log_likelihood;
+    }
+    if (gain <= 0)
+      return {};
+    return candidate;
+  }
+};
 struct Hypotheses {
+  JointWindow window;
+  bool refined = false;
   struct Track {
     Fit fit;
     double evidence;
@@ -191,7 +248,11 @@ struct Hypotheses {
   std::optional<Pose> conflict;
   double gap = 0;
   std::optional<Pose> update(const Atlas &m, Pose motion, Pose local,
-                             const Scan &s, V laser, std::vector<Fit> fresh) {
+                             const Scan &s, V laser, std::vector<Fit> fresh,
+                             std::optional<Pose> joint_center = {}) {
+    refined = false;
+    if (joint_center)
+      window.add(local, s);
     std::vector<Track> next;
     for (auto &t : tracks) {
       Pose pred = t.fit.p * motion;
@@ -271,7 +332,15 @@ struct Hypotheses {
         leader.fit.weak() ? 0 : std::min(3, leader.clear_frames + 1);
     if (leader.age < 6 || leader.clear_frames < 3)
       return {};
-    return tracks.front().fit.p;
+    if (joint_center && leader.fit.p.near(*joint_center, .350001, .520001)) {
+      if (auto better = window.improve(m, leader.fit, local, s, laser)) {
+        if (!better->p.near(*joint_center, .350001, .520001))
+          return leader.fit.p;
+        refined = true;
+        leader.fit = *better;
+      }
+    }
+    return leader.fit.p;
   }
 };
 } // namespace senad

@@ -76,6 +76,7 @@ struct Node : rclcpp::Node {
     e = std::make_unique<Engine>(Pose{
         {declare_parameter("laser_x", 0.), declare_parameter("laser_y", 0.)},
         declare_parameter("laser_yaw", 0.)});
+    e->joint_refine = declare_parameter("joint_refine", false);
     map = create_publisher<Map>("map", rclcpp::QoS(1).transient_local());
     odom = create_publisher<Odom>("senad/odom", 10);
     status = create_publisher<Text>("senad/status", 10);
@@ -223,6 +224,7 @@ struct Node : rclcpp::Node {
         << ",\"resume_hits\":" << e->resume_hits
         << ",\"local_score\":" << e->local.filter.local_score
         << ",\"blocked\":" << e->blocked << ",\"gap\":" << e->hypotheses.gap
+        << ",\"joint_applied\":" << e->hypotheses.refined
         << ",\"tracks\":" << e->hypotheses.tracks.size()
         << ",\"changed\":" << e->changes.ratio
         << ",\"weak\":" << e->local.filter.weak

@@ -9,6 +9,7 @@ struct Engine {
   Graph graph;
   Changes changes;
   Hypotheses hypotheses;
+  bool joint_refine = false;
   std::shared_ptr<const Atlas> atlas;
   Mode mode = Mode::Mapping;
   Pose offset, center, search_origin;
@@ -204,8 +205,10 @@ struct Engine {
             tracks.end());
       } else if (hypotheses.tracks.empty())
         fresh = wide(s, time);
-      auto result =
-          hypotheses.update(*atlas, motion, q, s, sensor.t, std::move(fresh));
+      auto result = hypotheses.update(
+          *atlas, motion, q, s, sensor.t, std::move(fresh),
+          joint_refine && mode == Mode::Soft ? std::optional<Pose>(center * q)
+                                             : std::nullopt);
       score = raw_score = support = -1;
       blocked = 0;
       if (!hypotheses.tracks.empty()) {

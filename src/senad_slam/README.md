@@ -214,3 +214,18 @@ build/scan-eval/compare_scan audit/global.yaml audit/scans.txt audit/optimized.t
 4. ALIGNING 以最多 0.5 m/s、0.8 rad/s 修正坐标变换，收敛后 TRACKING。查看 ros2 topic echo /senad/status。/senad/hard_next 设 true 后后续点选只进行局部定位，设回 false 后再次点选恢复软模式。
 
 回归测试覆盖双候选冲突后单帧胜出、连续确认及第九候选竞争。1219-3 旧图按六帧一组回放，改动前后均为 20 组锁定 6 组，局部参考达标 4 组，优化参考达标 1 组。该回放使用建图局部位姿推算相对运动，不能替代真实传感器闭环测试。
+
+### 多视角联合细化（实验选项，默认关闭）
+
+在已有定位启动参数中加入 `-p joint_refine:=true`，只影响软重定位。通过原有多候选确认后，再利用局部运动把历史激光投影到当前坐标系。缓存最多 4 个视角，至少需要两个与当前位姿有差异的历史视角。每帧最多抽取 160 点用于求解，逐帧以各自的雷达原点和原始点集验证自由空间。修正限制在 6 cm 和 0.035 rad 内，且不得超出手动搜索区。任一视角无效、分数下降超过 0.02 或总对数似然不升时沿用原结果。不会写入全局地图。
+
+`/senad/status` 的 `joint_applied` 表示上一次候选确认是否采用联合修正，保持到下一次候选更新或重置。离线对照在同一数据目录分别运行以下命令，测试程序使用建图局部位姿推算相对运动。
+
+```bash
+env -u SENAD_TEST_JOINT senad_test global.yaml scans.txt optimized.txt
+SENAD_TEST_JOINT=1 senad_test global.yaml scans.txt optimized.txt
+```
+
+`update_p95_ms` 包含区域搜索、候选维护和确认阶段，未包含传感器处理及 ROS 通信。原有 `p95_ms` 只测独立单帧搜索。
+
+1219-3 的 120 帧按每组 6 帧回放，两种模式均锁定 6/20 组。开启后 3 组采用修正，6 组相对后端参考的平均平移偏差由 147.72 mm 降至 144.89 mm，达标均为 1/6。云端 x86 三轮更新 P95 的中位数从 3.39 ms 变为 3.55 ms。参考来自同一建图记录，不能视为独立真值。

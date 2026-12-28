@@ -1,5 +1,6 @@
 #include "audit.hpp"
 #include "engine.hpp"
+#include <cstdlib>
 #include <iostream>
 using namespace senad;
 void require(bool ok, const char *msg) {
@@ -103,6 +104,25 @@ int main(int argc, char **argv) {
                       [&](auto &v) { return v.p.near(truth, .05, .04); }),
           "global");
   Fit a = m->check(truth, s, V::Zero());
+  JointWindow window;
+  for (int i = 0; i < 10; i++)
+    window.add({}, s);
+  require(window.views.size() == 1 && !window.improve(*m, a, {}, s, V::Zero()),
+          "duplicate view");
+  for (int i = 1; i <= 5; i++) {
+    Pose rel = step(-.1 * i, .02 * i, 1.);
+    window.add(rel, m->grid.simulate(truth * rel));
+  }
+  Fit biased = a;
+  biased.p.t.x() += .04;
+  verify(biased, m->grid, m->fine, s, V::Zero());
+  auto improved = window.improve(*m, biased, {}, s, V::Zero());
+  require(window.views.size() == 4 && improved &&
+              improved->p.near(truth, .02, .02),
+          "joint correction");
+  auto obstructed = window;
+  obstructed.views.front().points.assign(80, V::Zero());
+  require(!obstructed.improve(*m, biased, {}, s, V::Zero()), "bad history");
   Grid uncertain = m->grid;
   uncertain.quality.assign(uncertain.cells.size(), 0);
   Atlas untrusted(std::move(uncertain));
@@ -291,6 +311,9 @@ int main(int argc, char **argv) {
     std::ifstream optimized;
     if (argc == 4)
       optimized.open(argv[3]);
+    bool joint = std::getenv("SENAD_TEST_JOINT") != nullptr;
+    int corrections = 0;
+    std::vector<double> latency;
     int optimized_close = 0;
     Atlas site(Grid::load(argv[1]));
     std::ifstream in(argv[2]);
@@ -340,9 +363,15 @@ int main(int argc, char **argv) {
         static Pose prev;
         if (n % 6 == 0)
           prev = local;
-        auto result =
-            multi.update(site, prev.inv() * local, local, scan, V::Zero(),
-                         site.search(seed * local, scan, V::Zero()));
+        auto start = std::chrono::steady_clock::now();
+        auto result = multi.update(
+            site, prev.inv() * local, local, scan, V::Zero(),
+            site.search(seed * local, scan, V::Zero()),
+            joint ? std::optional<Pose>(seed * local) : std::nullopt);
+        latency.push_back(std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start)
+                              .count());
+        corrections += multi.refined;
         prev = local;
         if (result && result->near(seed * local, .350001, .520001)) {
           std::cout << "lock " << n << " error " << (result->t - p.t).norm()
@@ -373,6 +402,10 @@ int main(int argc, char **argv) {
                 << "\n";
     }
     require(n > 0, "empty replay");
+    std::sort(latency.begin(), latency.end());
+    std::cout << "joint " << joint << " corrected " << corrections
+              << " update_p95_ms " << latency.at(latency.size() * 95 / 100)
+              << "\n";
     std::sort(ms.begin(), ms.end());
     std::cout << "nodes " << n << " candidate " << accepted << " close " << good
               << " p95_ms " << ms[int(n * .95)] << "\n";
