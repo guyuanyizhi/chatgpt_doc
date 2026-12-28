@@ -103,6 +103,24 @@ int main(int argc, char **argv) {
   require(std::any_of(all.begin(), all.end(),
                       [&](auto &v) { return v.p.near(truth, .05, .04); }),
           "global");
+  std::atomic<bool> stop{true};
+  require(m->search({}, s, V::Zero(), true, &stop).empty(),
+          "global cancellation");
+  for (double r : {.035, .05, .16}) {
+    Grid g = room();
+    g.r = r;
+    Atlas edge(std::move(g));
+    Pose q{edge.grid.origin + V(6 * r, 7 * r), -.4};
+    auto boundary = edge.grid.simulate(q);
+    require(boundary.size() >= 20, "boundary scan");
+    auto ref =
+        edge.search({}, boundary, V::Zero(), true, nullptr, false, false);
+    auto fast = edge.search({}, boundary, V::Zero(), true);
+    require(ref.size() == fast.size(), "bounded size");
+    for (size_t i = 0; i < ref.size(); ++i)
+      require(ref[i].p.near(fast[i].p, 0, 0) && ref[i].score == fast[i].score,
+              "bounded mismatch");
+  }
   Hypotheses wider;
   Pose far = truth;
   far.t.x() += .55;

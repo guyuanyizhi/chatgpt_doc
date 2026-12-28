@@ -115,7 +115,7 @@ struct Atlas {
   }
   std::vector<Fit> search(Pose center, const Scan &s, V laser, bool all = false,
                           const std::atomic<bool> *cancel = nullptr,
-                          bool expanded = false) const {
+                          bool expanded = false, bool bounded = true) const {
     if (s.size() < 20)
       return {};
     struct Seed {
@@ -130,12 +130,98 @@ struct Atlas {
     int nx = all ? int(grid.r * grid.w / step) + 1 : 11,
         ny = all ? int(grid.r * grid.h / step) + 1 : 11;
     V base = all ? grid.origin : V(center.t - V(radius, radius));
+    // Group adjacent free translations in scanline order, preserving heap ties.
+    struct Block {
+      int i, j, size;
+    };
+    std::vector<Block> blocks;
+    std::vector<float> minima;
+    // Bilinear interpolation is bounded below by the minimum corner.
+    // Include one extra column for translation rounding.
+    const int span = all ? int(std::ceil(3 * step / coarse.r)) + 2 : 0;
+    if (all && bounded) {
+      for (int j = 0; j < ny; ++j) {
+        if (cancel && cancel->load())
+          return {};
+        for (int i = 0; i < nx;) {
+          V t = base + V(i * step, j * step);
+          if (grid.at(t) >= 0) {
+            ++i;
+            continue;
+          }
+          int count = 1;
+          while (count < 4 && i + count < nx &&
+                 grid.at(base + V((i + count) * step, j * step)) < 0)
+            ++count;
+          blocks.push_back({i, j, count});
+          i += count;
+        }
+      }
+      if (blocks.empty())
+        return {};
+      // Minimum of both interpolation rows across a four-pose interval.
+      minima.resize(coarse.d.size());
+      for (int y = 0; y + 1 < coarse.h; ++y) {
+        if (cancel && cancel->load())
+          return {};
+        std::deque<std::pair<int, float>> q;
+        for (int x = coarse.w - 1; x >= 0; --x) {
+          int k = y * coarse.w + x;
+          while (!q.empty() && q.front().first - k > span)
+            q.pop_front();
+          float z = std::min(coarse.d[k], coarse.d[k + coarse.w]);
+          while (!q.empty() && q.back().second >= z)
+            q.pop_back();
+          q.emplace_back(k, z);
+          minima[k] = q.front().second;
+        }
+      }
+    }
     for (int k = -N; k <= (all ? N - 1 : N); k++) {
       double a = center.a + k * (all ? pi / N : .04);
       Scan rotated;
       for (size_t i = 0; i < s.size();
            i += std::max<size_t>(1, s.size() / (all ? 32 : 72)))
         rotated.push_back(Eigen::Rotation2Dd(a) * s[i]);
+      auto leaf = [&](V t) {
+        double cost = 0;
+        for (auto &v : rotated) {
+          cost += std::min(.42, coarse.sample(t + v));
+          if (top.size() == 128 && cost > top.top().cost)
+            break;
+        }
+        if (top.size() < 128 || cost < top.top().cost) {
+          top.push({cost, {t, wrap(a)}});
+          if (top.size() > 128)
+            top.pop();
+        }
+      };
+      if (all && bounded) {
+        for (auto block : blocks) {
+          if (cancel && cancel->load())
+            return {};
+          if (block.size == 4 && top.size() == 128) {
+            V t = base + V(block.i * step, block.j * step);
+            double lb = 0;
+            for (auto &v : rotated) {
+              V u = ((t + v) - coarse.o) / coarse.r - V(.5, .5);
+              if (u.y() < 0 || u.y() >= coarse.h - 1 || u.x() >= coarse.w - 1 ||
+                  u.x() < -span)
+                lb += .42;
+              else
+                lb += std::min(.42, double(minima[int(u.y()) * coarse.w +
+                                                  std::max(0, int(u.x()))]));
+              if (lb > top.top().cost + 1e-8)
+                break;
+            }
+            if (lb > top.top().cost + 1e-8)
+              continue;
+          }
+          for (int b = 0; b < block.size; b++)
+            leaf(base + V((block.i + b) * step, block.j * step));
+        }
+        continue;
+      }
       for (int j = 0; j < ny; j++) {
         if (cancel && cancel->load())
           return {};
@@ -143,17 +229,7 @@ struct Atlas {
           V t = base + V(i * step, j * step);
           if (all ? grid.at(t) >= 0 : (t - center.t).norm() > radius + 1e-6)
             continue;
-          double cost = 0;
-          for (auto &v : rotated) {
-            cost += std::min(.42, coarse.sample(t + v));
-            if (top.size() == 128 && cost > top.top().cost)
-              break;
-          }
-          if (top.size() < 128 || cost < top.top().cost) {
-            top.push({cost, {t, wrap(a)}});
-            if (top.size() > 128)
-              top.pop();
-          }
+          leaf(t);
         }
       }
     }
