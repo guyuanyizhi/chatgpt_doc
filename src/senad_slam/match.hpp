@@ -184,6 +184,7 @@ struct Hypotheses {
     int age;
     Pose anchor;
     double history = 0, probability = 0;
+    int clear_frames = 0;
     double logWeight() const { return history + fit.log_likelihood; }
   };
   std::vector<Track> tracks;
@@ -198,6 +199,7 @@ struct Hypotheses {
       if (v.valid() && pred.near(v.p, .14, .08)) {
         Track updated{v, .75 * t.evidence + .25 * v.score, t.age + 1, t.anchor,
                       t.history};
+        updated.clear_frames = t.clear_frames;
         // A stationary repeat replaces the current view, never multiplies it.
         if (!local.near(t.anchor, .12, .18)) {
           updated.history = .7 * t.history + t.fit.log_likelihood;
@@ -235,8 +237,7 @@ struct Hypotheses {
                      [](const Track &a, const Track &b) {
                        return a.logWeight() > b.logWeight();
                      });
-    if (tracks.size() > 8)
-      tracks.resize(8);
+    // Compute ambiguity before limiting the next frame’s tracking cost.
     double sum = 0;
     for (auto &t : tracks) {
       t.probability =
@@ -252,14 +253,23 @@ struct Hypotheses {
       gap = std::min(gap, tracks.front().evidence - tracks[i].evidence);
     if (tracks.empty())
       return {};
-    if (gap < .065 || tracks.front().probability < .70) {
+    if (tracks.size() > 8)
+      tracks.resize(8);
+    // Only the same continuing leader can carry a streak across scans.
+    for (size_t i = 1; i < tracks.size(); ++i)
+      tracks[i].clear_frames = 0;
+    auto &leader = tracks.front();
+    if (gap < .065 || leader.probability < .70) {
+      leader.clear_frames = 0;
       conflict = local;
       return {};
     }
     if (conflict && local.near(*conflict, .12, .18))
       return {};
     conflict.reset();
-    if (tracks.front().age < 6 || tracks.front().fit.weak())
+    leader.clear_frames =
+        leader.fit.weak() ? 0 : std::min(3, leader.clear_frames + 1);
+    if (leader.age < 6 || leader.clear_frames < 3)
       return {};
     return tracks.front().fit.p;
   }

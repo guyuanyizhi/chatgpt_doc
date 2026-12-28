@@ -137,6 +137,25 @@ int main(int argc, char **argv) {
   require(!views.tracks.empty() && views.tracks.front().age == 2 &&
               views.tracks.front().anchor.near(advance, .001, .001),
           "motion evidence missing");
+  auto shifted = m->grid.simulate(truth * advance);
+  require(!h.update(*m, advance, advance, shifted, V::Zero(), {}),
+          "one clear scan after conflict locked");
+  require(!h.update(*m, {}, advance, shifted, V::Zero(), {}),
+          "two clear scans after conflict locked");
+  require(h.update(*m, {}, advance, shifted, V::Zero(), {}).has_value(),
+          "stable leader failed to recover");
+  std::vector<Fit> many{a};
+  for (int i = 1; i <= 8; ++i) {
+    Fit v = third;
+    v.p.t.x() += i;
+    v.log_likelihood = a.log_likelihood - i;
+    v.score = i == 8 ? a.score : .6;
+    many.push_back(v);
+  }
+  Hypotheses crowded;
+  crowded.update(*m, {}, {}, s, V::Zero(), many);
+  require(crowded.conflict && crowded.tracks.size() == 8,
+          "pruning hid ninth rival");
   auto wall = room();
   for (int j = 0; j < 140; j++)
     wall.cells[j * 180 + 105] = 8;
