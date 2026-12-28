@@ -229,3 +229,25 @@ SENAD_TEST_JOINT=1 senad_test global.yaml scans.txt optimized.txt
 `update_p95_ms` 包含区域搜索、候选维护和确认阶段，未包含传感器处理及 ROS 通信。原有 `p95_ms` 只测独立单帧搜索。
 
 1219-3 的 120 帧按每组 6 帧回放，两种模式均锁定 6/20 组。开启后 3 组采用修正，6 组相对后端参考的平均平移偏差由 147.72 mm 降至 144.89 mm，达标均为 1/6。云端 x86 三轮更新 P95 的中位数从 3.39 ms 变为 3.55 ms。参考来自同一建图记录，不能视为独立真值。
+
+### 软重定位自适应搜索（实验，默认关闭）
+
+定位节点启动时加 `-p adaptive_search:=true`。先搜半径 0.35 m，当前无候选、无保留轨迹且无待解除歧义时，同帧追加一次 0.70 m 搜索。之后保持扩大范围到候选状态重置。粗搜步长从 7 cm 变成 14 cm，角度范围仍为 ±0.52 rad。点选重新开始时恢复小窗口。观察 /senad/status 的 soft_radius_m，仅在软搜索期间有意义。硬模式和全图恢复不受影响。扩大范围可能锁到相邻货架，建议仅离线或停车评估。
+
+1219-3 回放使用相同的 120 帧，每 6 帧一组，按建图局部位姿生成相对运动和点选偏差，角偏差 +0.15 rad。联合细化关闭。各列为固定 → 自适应，参考达标需平移不超过 10 cm 且角差不超过 0.05 rad。两套参考均非独立真值。
+
+|偏差 m|锁定组数 / 20|局部参考达标|优化参考达标|更新 P95 ms，x86 三轮中位数|
+|---|---|---|---|---|
+|0.20|6 → 7|4 → 4|1 → 1|3.40 → 4.64|
+|0.40|0 → 6|0 → 3|0 → 1|3.07 → 5.08|
+|0.55|0 → 6|0 → 4|0 → 1|3.11 → 5.26|
+|0.70|0 → 3|0 → 2|0 → 0|3.31 → 5.62|
+
+在数据目录运行以下对照。查看 six-node groups、optimized_close、update_p95_ms。最后一行 nodes 仍为固定窗口单帧基线。
+```bash
+unset SENAD_TEST_JOINT SENAD_TEST_ADAPTIVE
+for d in 0.2 0.4 0.55 0.7; do
+  SENAD_TEST_DISTANCE=$d senad_test global.yaml scans.txt optimized.txt
+  SENAD_TEST_DISTANCE=$d SENAD_TEST_ADAPTIVE=1 senad_test global.yaml scans.txt optimized.txt
+done
+```

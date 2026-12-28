@@ -103,6 +103,17 @@ int main(int argc, char **argv) {
   require(std::any_of(all.begin(), all.end(),
                       [&](auto &v) { return v.p.near(truth, .05, .04); }),
           "global");
+  Hypotheses wider;
+  Pose far = truth;
+  far.t.x() += .55;
+  std::optional<Pose> fixed;
+  for (int i = 0; i < 6; i++)
+    fixed = wider.soft(*m, {}, {}, s, V::Zero(), far, false, true);
+  require(wider.expanded && fixed && fixed->near(truth, .05, .04),
+          "expanded recovery");
+  wider = {};
+  wider.soft(*m, {}, {}, s, V::Zero(), truth, false, true);
+  require(!wider.expanded && !wider.tracks.empty(), "unnecessary expansion");
   Fit a = m->check(truth, s, V::Zero());
   JointWindow window;
   for (int i = 0; i < 10; i++)
@@ -311,6 +322,10 @@ int main(int argc, char **argv) {
     std::ifstream optimized;
     if (argc == 4)
       optimized.open(argv[3]);
+    bool adaptive = std::getenv("SENAD_TEST_ADAPTIVE") != nullptr;
+    auto distance = std::getenv("SENAD_TEST_DISTANCE");
+    double offset = distance ? std::stod(distance) : .2;
+    int widened = 0;
     bool joint = std::getenv("SENAD_TEST_JOINT") != nullptr;
     int corrections = 0;
     std::vector<double> latency;
@@ -338,7 +353,7 @@ int main(int argc, char **argv) {
         scan.push_back(v);
       auto t = std::chrono::steady_clock::now();
       Pose click = p;
-      click.t += Eigen::Rotation2Dd(n * 2.4) * V(.2, 0);
+      click.t += Eigen::Rotation2Dd(n * 2.4) * V(offset, 0);
       click.a += .15;
       auto peaks = site.search(click, scan, V::Zero());
       ms.push_back(std::chrono::duration<double, std::milli>(
@@ -364,16 +379,16 @@ int main(int argc, char **argv) {
         if (n % 6 == 0)
           prev = local;
         auto start = std::chrono::steady_clock::now();
-        auto result = multi.update(
-            site, prev.inv() * local, local, scan, V::Zero(),
-            site.search(seed * local, scan, V::Zero()),
-            joint ? std::optional<Pose>(seed * local) : std::nullopt);
+        auto result = multi.soft(site, prev.inv() * local, local, scan,
+                                 V::Zero(), seed * local, joint, adaptive);
+        if (n % 6 == 5 && multi.expanded)
+          ++widened;
         latency.push_back(std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - start)
                               .count());
         corrections += multi.refined;
         prev = local;
-        if (result && result->near(seed * local, .350001, .520001)) {
+        if (result) {
           std::cout << "lock " << n << " error " << (result->t - p.t).norm()
                     << " score " << multi.tracks[0].fit.score << " evidence "
                     << multi.tracks[0].evidence << " gap " << multi.gap << "\n";
@@ -394,6 +409,8 @@ int main(int argc, char **argv) {
       }
       ++n;
     }
+    std::cout << "offset " << offset << " adaptive " << adaptive << " widened "
+              << widened << "\n";
     std::cout << "six-node groups " << n / 6 << " locked " << locked
               << " close " << close << "\n";
     if (argc == 4) {

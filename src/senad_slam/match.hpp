@@ -114,7 +114,8 @@ struct Atlas {
     return v;
   }
   std::vector<Fit> search(Pose center, const Scan &s, V laser, bool all = false,
-                          const std::atomic<bool> *cancel = nullptr) const {
+                          const std::atomic<bool> *cancel = nullptr,
+                          bool expanded = false) const {
     if (s.size() < 20)
       return {};
     struct Seed {
@@ -124,10 +125,11 @@ struct Atlas {
     };
     std::priority_queue<Seed> top;
     int N = all ? 36 : 13;
-    double step = all ? std::max(.25, coarse.r) : .07;
+    const double radius = expanded ? .70 : .35;
+    double step = all ? std::max(.25, coarse.r) : radius / 5;
     int nx = all ? int(grid.r * grid.w / step) + 1 : 11,
         ny = all ? int(grid.r * grid.h / step) + 1 : 11;
-    V base = all ? grid.origin : V(center.t - V(.35, .35));
+    V base = all ? grid.origin : V(center.t - V(radius, radius));
     for (int k = -N; k <= (all ? N - 1 : N); k++) {
       double a = center.a + k * (all ? pi / N : .04);
       Scan rotated;
@@ -139,7 +141,7 @@ struct Atlas {
           return {};
         for (int i = 0; i < nx; i++) {
           V t = base + V(i * step, j * step);
-          if (all ? grid.at(t) >= 0 : (t - center.t).norm() > .350001)
+          if (all ? grid.at(t) >= 0 : (t - center.t).norm() > radius + 1e-6)
             continue;
           double cost = 0;
           for (auto &v : rotated) {
@@ -169,7 +171,7 @@ struct Atlas {
       used.push_back(i->p);
       auto p = refine(coarse, i->p, s).p;
       auto v = check(p, s, laser);
-      if ((all || center.near(v.p, .350001, .520001)) && v.valid())
+      if ((all || center.near(v.p, radius + 1e-6, .520001)) && v.valid())
         out.push_back(v);
       if (used.size() >= (all ? 24 : 8))
         break;
@@ -247,6 +249,31 @@ struct Hypotheses {
   std::vector<Track> tracks;
   std::optional<Pose> conflict;
   double gap = 0;
+  bool expanded = false;
+  double radius() const { return expanded ? .70 : .35; }
+  std::optional<Pose> soft(const Atlas &m, Pose motion, Pose local,
+                           const Scan &s, V laser, Pose center, bool joint,
+                           bool adaptive) {
+    auto fresh = m.search(center, s, laser, false, nullptr, expanded);
+    tracks.erase(
+        std::remove_if(
+            tracks.begin(), tracks.end(),
+            [&](auto &t) {
+              return !(t.fit.p * motion).near(center, radius() + 1e-6, .520001);
+            }),
+        tracks.end());
+    // Do not widen while nearby hypotheses are still competing.
+    if (adaptive && !expanded && s.size() >= 20 && tracks.empty() &&
+        fresh.empty() && !conflict) {
+      expanded = true;
+      fresh = m.search(center, s, laser, false, nullptr, true);
+    }
+    auto result = update(m, motion, local, s, laser, std::move(fresh),
+                         joint ? std::optional<Pose>(center) : std::nullopt);
+    if (result && !result->near(center, radius() + 1e-6, .520001))
+      return {};
+    return result;
+  }
   std::optional<Pose> update(const Atlas &m, Pose motion, Pose local,
                              const Scan &s, V laser, std::vector<Fit> fresh,
                              std::optional<Pose> joint_center = {}) {
@@ -332,9 +359,10 @@ struct Hypotheses {
         leader.fit.weak() ? 0 : std::min(3, leader.clear_frames + 1);
     if (leader.age < 6 || leader.clear_frames < 3)
       return {};
-    if (joint_center && leader.fit.p.near(*joint_center, .350001, .520001)) {
+    if (joint_center &&
+        leader.fit.p.near(*joint_center, radius() + 1e-6, .520001)) {
       if (auto better = window.improve(m, leader.fit, local, s, laser)) {
-        if (!better->p.near(*joint_center, .350001, .520001))
+        if (!better->p.near(*joint_center, radius() + 1e-6, .520001))
           return leader.fit.p;
         refined = true;
         leader.fit = *better;

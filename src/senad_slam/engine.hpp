@@ -9,7 +9,7 @@ struct Engine {
   Graph graph;
   Changes changes;
   Hypotheses hypotheses;
-  bool joint_refine = false;
+  bool joint_refine = false, adaptive_search = false;
   std::shared_ptr<const Atlas> atlas;
   Mode mode = Mode::Mapping;
   Pose offset, center, search_origin;
@@ -192,23 +192,17 @@ struct Engine {
       return true;
     }
     if (!confirmed) {
-      std::vector<Fit> fresh;
+      std::optional<Pose> result;
       if (mode == Mode::Soft) {
-        fresh = atlas->search(center * q, s, sensor.t);
-        auto &tracks = hypotheses.tracks;
-        tracks.erase(
-            std::remove_if(
-                tracks.begin(), tracks.end(),
-                [&](auto &t) {
-                  return !(t.fit.p * motion).near(center * q, .350001, .520001);
-                }),
-            tracks.end());
-      } else if (hypotheses.tracks.empty())
-        fresh = wide(s, time);
-      auto result = hypotheses.update(
-          *atlas, motion, q, s, sensor.t, std::move(fresh),
-          joint_refine && mode == Mode::Soft ? std::optional<Pose>(center * q)
-                                             : std::nullopt);
+        result = hypotheses.soft(*atlas, motion, q, s, sensor.t, center * q,
+                                 joint_refine, adaptive_search);
+      } else {
+        std::vector<Fit> fresh;
+        if (hypotheses.tracks.empty())
+          fresh = wide(s, time);
+        result =
+            hypotheses.update(*atlas, motion, q, s, sensor.t, std::move(fresh));
+      }
       score = raw_score = support = -1;
       blocked = 0;
       if (!hypotheses.tracks.empty()) {
@@ -219,8 +213,7 @@ struct Engine {
         blocked = f.blocked;
       }
       state = hypotheses.conflict ? "AMBIGUOUS" : "RELOCALIZING";
-      if (result &&
-          (mode != Mode::Soft || result->near(center * q, .350001, .520001))) {
+      if (result) {
         confirmed = true;
         target = *result * q.inv();
         last_verified = time;
