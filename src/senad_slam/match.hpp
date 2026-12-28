@@ -5,14 +5,29 @@ namespace senad {
 struct Fit {
   Pose p;
   double score = 0, blocked = 0, known = 0, precise = 0;
+  double raw_score = 0, support = 1, log_likelihood = 0;
   M info = M::Zero();
-  bool valid() const { return score > .54 && blocked < .12 && known > .42; }
+  bool valid() const {
+    return score > .54 && raw_score > .54 && support >= .6 && blocked < .12 &&
+           known > .42;
+  }
   bool weak() const {
     return info.topLeftCorner<2, 2>().determinant() <
            .025 * std::pow(info.topLeftCorner<2, 2>().trace(), 2) + 1e-8;
   }
 };
-inline Fit refine(const Field &f, Pose p, const Scan &s) {
+// Scale the normal equations by reliability (equivalent to applying
+// sqrt(weight) to each interpolated residual and its Jacobian).
+inline double reliability(const Grid &grid, V point) {
+  if (grid.quality.empty())
+    return 1.;
+  int k = grid.id(point);
+  if (k < 0)
+    return 1.;
+  return grid.quality[k] == 0 ? .25 : 1.;
+}
+inline Fit refine(const Field &f, Pose p, const Scan &s,
+                  const Grid *grid = nullptr) {
   Fit fit;
   for (int it = 0; it < 10; it++) {
     M h = M::Zero();
@@ -23,6 +38,8 @@ inline Fit refine(const Field &f, Pose p, const Scan &s) {
       double z = f.sample(p.t + u, &g);
       D j(g.x(), g.y(), u.x() * g.y() - u.y() * g.x());
       double w = 1 / (1 + 100 * z * z);
+      if (grid)
+        w *= reliability(*grid, p.t + u);
       h += w * j * j.transpose();
       b += w * z * j;
     }
@@ -40,11 +57,16 @@ inline Fit refine(const Field &f, Pose p, const Scan &s) {
 inline void verify(Fit &v, const Grid &g, const Field &f, const Scan &s,
                    V laser) {
   int hits = 0, known = 0, bad = 0, n = 0;
-  double precise = 0;
+  double precise = 0, weighted = 0, total = 0, log_sum = 0;
   for (size_t j = 0; j < s.size(); ++j) {
     V b = v.p.apply(s[j]);
     double z = f.sample(b);
-    precise += std::exp(-.5 * std::pow(z / g.r, 2));
+    const double w = reliability(g, b);
+    const double hit = std::exp(-.5 * std::pow(z / g.r, 2));
+    precise += hit;
+    total += w;
+    weighted += w * (.45 * hit + .55 * (z < 1.65 * g.r));
+    log_sum += w * std::log(.1 + .9 * hit);
     hits += z < 1.65 * g.r;
     known += g.at(b) != 0 || z < 1.65 * g.r;
     if (j % 3 == 0) {
@@ -62,9 +84,14 @@ inline void verify(Fit &v, const Grid &g, const Field &f, const Scan &s,
   v.known = double(known) / std::max<size_t>(1, s.size());
   v.blocked = double(bad) / std::max(1, n);
   v.precise = precise / std::max<size_t>(1, s.size());
-  v.score = std::max(0., (.45 * precise + .55 * hits) /
-                                 std::max<size_t>(1, s.size()) -
-                             .9 * v.blocked);
+  const double count = std::max<size_t>(1, s.size());
+  v.support = total / count;
+  v.log_likelihood = log_sum / count - .9 * v.blocked - (1. - v.support);
+  v.score = std::max(0., weighted / std::max(1., total) - .9 * v.blocked);
+  v.raw_score = std::max(0., (.45 * precise + .55 * hits) /
+                                     std::max<size_t>(1, s.size()) -
+                                 .9 * v.blocked);
+  v.score = std::min(v.score, v.raw_score);
 }
 struct Atlas {
   Grid grid;
@@ -72,6 +99,17 @@ struct Atlas {
   explicit Atlas(Grid g) : grid(std::move(g)), fine(grid), coarse(grid, 2) {}
   Fit check(Pose p, const Scan &s, V laser) const {
     auto v = refine(fine, p, s);
+    // Locate the basin before changing residual weights. Otherwise a bad
+    // starting pose can downweight unrelated inliers on the way to the wall.
+    if (!grid.quality.empty() &&
+        std::any_of(s.begin(), s.end(), [&](const V &pt) {
+          return reliability(grid, v.p.apply(pt)) < 1.;
+        })) {
+      auto adjusted = refine(fine, v.p, s, &grid);
+      if (!v.p.near(adjusted.p, .07, .035))
+        return {};
+      v = adjusted;
+    }
     verify(v, grid, fine, s, laser);
     return v;
   }
@@ -144,6 +182,9 @@ struct Hypotheses {
     Fit fit;
     double evidence;
     int age;
+    Pose anchor;
+    double history = 0, probability = 0;
+    double logWeight() const { return history + fit.log_likelihood; }
   };
   std::vector<Track> tracks;
   std::optional<Pose> conflict;
@@ -154,14 +195,23 @@ struct Hypotheses {
     for (auto &t : tracks) {
       Pose pred = t.fit.p * motion;
       auto v = m.check(pred, s, laser);
-      if (v.valid() && pred.near(v.p, .14, .08))
-        next.push_back({v, .75 * t.evidence + .25 * v.score, t.age + 1});
+      if (v.valid() && pred.near(v.p, .14, .08)) {
+        Track updated{v, .75 * t.evidence + .25 * v.score, t.age + 1, t.anchor,
+                      t.history};
+        // A stationary repeat replaces the current view, never multiplies it.
+        if (!local.near(t.anchor, .12, .18)) {
+          updated.history = .7 * t.history + t.fit.log_likelihood;
+          updated.anchor = local;
+        }
+        next.push_back(updated);
+      }
     }
     for (auto &v : fresh)
       if (v.valid())
-        next.push_back({v, v.score, 1});
-    std::stable_sort(next.begin(), next.end(),
-                     [](auto &a, auto &b) { return a.age > b.age; });
+        next.push_back({v, v.score, 1, local});
+    std::stable_sort(next.begin(), next.end(), [](auto &a, auto &b) {
+      return a.age != b.age ? a.age > b.age : a.fit.score > b.fit.score;
+    });
     tracks.clear();
     for (auto &t : next) {
       if (std::none_of(tracks.begin(), tracks.end(), [&](auto &q) {
@@ -169,16 +219,40 @@ struct Hypotheses {
           }))
         tracks.push_back(t);
     }
-    std::sort(tracks.begin(), tracks.end(),
-              [](auto &a, auto &b) { return a.evidence > b.evidence; });
+    // A new hypothesis starts at the mean existing log prior, so it
+    // does not win solely because older tracks have negative log sums.
+    double prior = 0;
+    int continuing = 0;
+    for (auto &t : tracks)
+      if (t.age > 1) {
+        prior += t.history;
+        ++continuing;
+      }
+    for (auto &t : tracks)
+      if (t.age == 1)
+        t.history = prior / std::max(1, continuing);
+    std::stable_sort(tracks.begin(), tracks.end(),
+                     [](const Track &a, const Track &b) {
+                       return a.logWeight() > b.logWeight();
+                     });
     if (tracks.size() > 8)
       tracks.resize(8);
-    gap = tracks.empty()       ? 0
-          : tracks.size() == 1 ? 1
-                               : tracks[0].evidence - tracks[1].evidence;
+    double sum = 0;
+    for (auto &t : tracks) {
+      t.probability =
+          std::exp(4 * (t.logWeight() - tracks.front().logWeight()));
+      sum += t.probability;
+    }
+    for (auto &t : tracks)
+      t.probability /= sum;
+    // Likelihood order need not be score order. A third hypothesis can
+    // still be the strongest rival under the raw geometric evidence gate.
+    gap = tracks.empty() ? 0. : 1.;
+    for (size_t i = 1; i < tracks.size(); ++i)
+      gap = std::min(gap, tracks.front().evidence - tracks[i].evidence);
     if (tracks.empty())
       return {};
-    if (gap < .065) {
+    if (gap < .065 || tracks.front().probability < .70) {
       conflict = local;
       return {};
     }

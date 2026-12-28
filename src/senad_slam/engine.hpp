@@ -16,6 +16,7 @@ struct Engine {
   std::string state = "MAPPING";
   double last = -1, last_verified = -1, next = 0, score = -1, blocked = 0,
          travel = 0;
+  double raw_score = -1, support = -1;
   int failures = 0;
   bool confirmed = false, busy = false;
   std::atomic<bool> cancel{false};
@@ -48,7 +49,7 @@ struct Engine {
     confirmed = false;
     failures = 0;
     next = 0;
-    score = -1;
+    score = raw_score = support = -1;
     blocked = 0;
     travel = 0;
     last_verified = -1;
@@ -125,7 +126,7 @@ struct Engine {
       if (pending.valid())
         reset(pose(), mode);
       hypotheses = {};
-      score = -1;
+      score = raw_score = support = -1;
       blocked = 0;
       target.reset();
       if (confirmed) {
@@ -157,11 +158,13 @@ struct Engine {
         fresh = wide(s, time);
       auto result =
           hypotheses.update(*atlas, motion, q, s, sensor.t, std::move(fresh));
-      score = -1;
+      score = raw_score = support = -1;
       blocked = 0;
       if (!hypotheses.tracks.empty()) {
         auto &f = hypotheses.tracks.front().fit;
         score = f.score;
+        raw_score = f.raw_score;
+        support = f.support;
         blocked = f.blocked;
       }
       state = hypotheses.conflict ? "AMBIGUOUS" : "RELOCALIZING";
@@ -182,6 +185,8 @@ struct Engine {
       auto pred = target.value_or(offset) * q;
       auto f = atlas->check(pred, s, sensor.t);
       score = f.score;
+      raw_score = f.raw_score;
+      support = f.support;
       blocked = f.blocked;
       if (f.valid() && !f.weak() && pred.near(f.p, .15, .1)) {
         target = f.p * q.inv();

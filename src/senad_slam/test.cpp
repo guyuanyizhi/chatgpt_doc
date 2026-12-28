@@ -103,12 +103,40 @@ int main(int argc, char **argv) {
                       [&](auto &v) { return v.p.near(truth, .05, .04); }),
           "global");
   Fit a = m->check(truth, s, V::Zero());
+  Grid uncertain = m->grid;
+  uncertain.quality.assign(uncertain.cells.size(), 0);
+  Atlas untrusted(std::move(uncertain));
+  auto discounted = untrusted.check(truth, s, V::Zero());
+  require(discounted.raw_score > .9 && discounted.support < .3 &&
+              !discounted.valid(),
+          "conflict-only lock");
+  require(a.valid() && std::abs(a.score - a.raw_score) < 1e-9,
+          "unmasked score");
   Fit b = a;
   b.p.t.x() += 1;
   Hypotheses h;
   for (int i = 0; i < 10; i++)
     require(!h.update(*m, {}, {}, s, V::Zero(), {a, b}), "twins");
   require(h.conflict.has_value(), "no conflict");
+  require(h.tracks.size() == 2 && std::abs(h.tracks[0].probability - .5) < 1e-6,
+          "stationary posterior");
+  require(!h.update(*m, {}, {}, s, V::Zero(), {a}), "lost rival at rest");
+  Hypotheses ranked;
+  Fit runner = b, third = b;
+  runner.score = .65;
+  runner.log_likelihood = a.log_likelihood - .75;
+  third.p.t.y() += 1;
+  third.log_likelihood = a.log_likelihood - 1.;
+  ranked.update(*m, {}, {}, s, V::Zero(), {a, runner, third});
+  require(ranked.conflict && ranked.gap < .001, "lower-ranked rival ignored");
+  Hypotheses views;
+  views.update(*m, {}, {}, s, V::Zero(), {a});
+  auto advance = step(.16, 0, 1.);
+  views.update(*m, advance, advance, m->grid.simulate(truth * advance),
+               V::Zero(), {});
+  require(!views.tracks.empty() && views.tracks.front().age == 2 &&
+              views.tracks.front().anchor.near(advance, .001, .001),
+          "motion evidence missing");
   auto wall = room();
   for (int j = 0; j < 140; j++)
     wall.cells[j * 180 + 105] = 8;
@@ -154,6 +182,23 @@ int main(int argc, char **argv) {
   require(mapping.graph.nodes.size() >= 4 &&
               mapping.pose().near(step(.2, 0, 4.9), .07, .03),
           "mapping drift");
+  require(Graph::errorRatio({{.055, 0}, .03}, {}, false) > 1.,
+          "joint graph residual");
+  Graph held;
+  for (int i = 0; i < 9; ++i)
+    held.add(truth * step(.25, 0, i),
+             m->grid.simulate(truth * step(.25, 0, i)));
+  auto expected = held.relative(0, 8);
+  auto prior_edges = held.edges.size();
+  auto prior_tail = held.nodes.back().p;
+  auto saved = held.nodes[6].s;
+  held.nodes[6].s.clear();
+  require(!held.propose(0, 8, expected, m.get()) &&
+              held.edges.size() == prior_edges &&
+              held.nodes.back().p.near(prior_tail, 1e-12, 1e-12),
+          "held-out rollback");
+  held.nodes[6].s = saved;
+  require(held.propose(0, 8, expected, m.get()), "verified closure");
   Graph g;
   for (int i = 0; i < 6; i++)
     g.add({{.3 * i, 0}, 0}, s);

@@ -16,6 +16,14 @@ struct Graph {
   std::vector<Edge> edges;
   V laser = V::Zero();
   int rejected = 0;
+  double last_max_ratio = 0;
+  // Joint translation/yaw residual in units of the existing edge limits.
+  // A simultaneous large rotation and translation may violate the joint
+  // budget even if the individual components appear acceptable.
+  static double errorRatio(Pose actual, Pose expected, bool loop) {
+    return std::hypot((actual.t - expected.t).norm() / (loop ? .13 : .06),
+                      wrap(actual.a - expected.a) / (loop ? .06 : .035));
+  }
   Pose relative(int i, int j) const { return nodes[i].p.inv() * nodes[j].p; }
   // Incremental active set. Older nodes stay fixed except at loop closure.
   bool solve(int first) {
@@ -75,19 +83,36 @@ struct Graph {
       if (dx.norm() < 1e-6)
         break;
     }
-    for (auto &e : edges)
-      if (!relative(e.i, e.j).near(e.z, e.loop ? .13 : .06,
-                                   e.loop ? .06 : .035))
+    last_max_ratio = 0;
+    for (const auto &e : edges) {
+      const double ratio = errorRatio(relative(e.i, e.j), e.z, e.loop);
+      if (!std::isfinite(ratio))
         return false;
-    return true;
+      last_max_ratio = std::max(last_max_ratio, ratio);
+    }
+    return last_max_ratio <= 1.;
   }
-  bool propose(int i, int j, Pose z) {
+  bool propose(int i, int j, Pose z, const Atlas *reference = nullptr) {
+    if (i < 0 || j <= i || j >= int(nodes.size()) || !z.t.allFinite() ||
+        !std::isfinite(z.a) || (reference && j - i < 7)) {
+      ++rejected;
+      return false;
+    }
     std::vector<Pose> backup;
     for (auto &n : nodes)
       backup.push_back(n.p);
     edges.push_back({i, j, z, true});
-    if (solve(1))
-      return true;
+    if (solve(1)) {
+      if (!reference)
+        return true;
+      // Hold out j-2 during candidate generation. Check that observation
+      // directly at the optimized pose, without fitting it to the reference.
+      Fit held;
+      held.p = backup[i] * nodes[i].p.inv() * nodes[j - 2].p;
+      verify(held, reference->grid, reference->fine, nodes[j - 2].s, laser);
+      if (held.valid() && held.score >= .7)
+        return true;
+    }
     edges.pop_back();
     for (size_t k = 0; k < nodes.size(); k++)
       nodes[k].p = backup[k];
@@ -150,8 +175,8 @@ struct Graph {
       auto check = m.check(prev, nodes[j - 1].s, laser);
       if (!tied && check.valid() && check.score > .75 &&
           prev.near(check.p, .06, .04)) {
-        propose(i, j, nodes[i].p.inv() * best.p);
-        break;
+        if (propose(i, j, nodes[i].p.inv() * best.p, &m))
+          break;
       }
     }
   }

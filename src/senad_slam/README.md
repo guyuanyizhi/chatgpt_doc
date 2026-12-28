@@ -27,7 +27,7 @@ PATH="$(ros2 pkg prefix senad_slam)/lib/senad_slam:$PATH" python3 src/senad_slam
 - 输入为单个平面 LaserScan /scan、底盘坐标系的角速度 /imu 和前向轮速 /wheel_odom。后两者可缺省。每个话题使用一致的 ROS 时间，扫描时间戳代表首束。回放请启用 use_sim_time 并提供 /clock。时间回退需重启。
 - 激光坐标系名默认 laser。用 laser_frame、laser_x、laser_y、laser_yaw 明确指定外参，单位米、弧度。另由机器人发布一致的 base_link 到激光静态 TF。没有自动外参标定。
 - 节点独占 map → odom → base_link 和 /map。关闭其他 TF 和地图发布者，轮速驱动只发速度话题。输出 /senad/odom 为局部里程计，协方差仅对应局部滤波器的 x、y、yaw。导航启动文件将其重映射到 /odom。
-- /senad/status 是 JSON。global_score 为最近一次全局评分，-1 表示无值。local_score 为最近局部匹配值。blocked 为抽样射线穿墙比例，tracks 和 gap 是重定位期间保留的候选数和前两名证据差，单候选时 gap=1，不代表全图唯一。frontend_ms 是本次处理耗时，未包括后台全图搜索、地图渲染或保存。全局校验与局部更新是不同频率。
+- /senad/status 是 JSON。global_score 为最近一次全局评分，-1 表示无值。local_score 为最近局部匹配值。blocked 为抽样射线穿墙比例，tracks 和 gap 是重定位期间保留的候选数和最高权重候选与其余候选中最高平滑评分的差值，单候选时 gap=1，不代表全图唯一。frontend_ms 是本次处理耗时，未包括后台全图搜索、地图渲染或保存。全局校验与局部更新是不同频率。
 - SOFT 点选立刻重设 map → odom，保留局部连续性，清除旧候选。搜索限制 0.35 m / 0.52 rad，至少连续六次确认。相似候选需要新视角。HARD_LOCAL 不搜地图。手动切换只影响后续点选。首次确认和局部跟踪失败时全局位姿均可能不准。
 - 没有复用旧版轨迹编号或 Lua 参数。旧版 0.25 评分不能套用。新分数由距离响应、命中率、穿墙惩罚组成。阈值 0.54 尚未现场标定。
 
@@ -107,4 +107,24 @@ global 使用保存后的位姿，local_diagnostic 只使用子图局部位姿�
 
 加载新导出的 global.yaml 后，在 RViz 增加 Map 显示项，选择 /senad/map_conflicts，Durability 选 Transient Local，Fixed Frame 选 map。100 代表冲突，0 代表其他重叠，-1 代表证据不足。只用作诊断显示，禁止作为导航地图或代价地图。
 
-查看 /senad/status 中的 overlap_cells 与 conflict_cells。按当前输出位姿投影激光点，统计落点周围 3×3 范围内去重后的重叠格数和冲突格数。无诊断图、硬定位或无扫描时输出 -1。零冲突不代表定位正确。离线 senad_test 使用确认候选位姿，纠偏期间可能与实时输出不同。诊断图不修改原图、评分、锁定条件或导航状态。
+查看 /senad/status 中的 overlap_cells 与 conflict_cells。按当前输出位姿投影激光点，统计落点周围 3×3 范围内去重后的重叠格数和冲突格数。无诊断图、硬定位或无扫描时输出 -1。零冲突不代表定位正确。离线 senad_test 使用确认候选位姿，纠偏期间可能与实时输出不同。新版本在匹配时读取冲突层作为权重，不修改原始地图。运行时显示的 3×3 统计只用于诊断。
+
+## 地图加权、候选竞争与回环复查
+
+这三处调整借鉴了下列 GitHub 项目的公开实现。链接固定到核对过的源码版本。本包独立实现二维逻辑，无需额外安装这三个项目。参数是本项目的实验值。
+
+1. [Cartographer 2D 插值残差](https://github.com/cartographer-project/cartographer/blob/877157a0d91788a7700221d87232d412cb3c1ef4/cartographer/mapping/internal/2d/scan_matching/occupied_space_cost_function_2d.cc#L48-L63)。本项目继续使用双线性距离场。先按原图精配准，激光落点命中冲突格时，再以 0.25 权重对该格参与的正规方程做额外精配准。偏移超过 7 cm 或 0.035 rad 时丢弃候选。验证取加权和原始分数中较低者，穿墙检查仍覆盖原有抽样射线。有效权重总和除以激光点数须至少为 0.6。没有冲突层或无冲突命中时不触发第二次精配准。
+2. [Nav2 AMCL 激光似然场](https://github.com/ros-navigation/navigation2/blob/b0008676498551f7c02bc8c195349b437e5a0323/nav2_amcl/src/sensors/laser/likelihood_field_model_prob.cpp#L167-L195)。每个候选使用激光距离的平均对数似然、冲突惩罚和穿墙惩罚。平移超过 12 cm 或转角超过 0.18 rad 后累计上一视角证据，历史系数为 0.7。同一视角只替换当前观测。最多保留八个候选，按对数权重的四倍做 softmax。最高相对权重至少 0.70，且平滑评分领先其他所有保留候选至少 0.065，仍须通过六次确认和退化保护。候选是在搜索窗口中生成的有限集合，单候选权重为 1 不代表真实位置一定正确。
+3. [RTAB-Map 优化后最大误差检查](https://github.com/introlab/rtabmap/blob/d9af94e189bb6b66ace541aed1c9898f058a6cf1/corelib/src/Rtabmap.cpp#L3470-L3565)。检查全图各边平移与角度残差分别除以各自限值后的联合范数。普通边限值 6 cm 和 0.035 rad，回环边 13 cm 和 0.06 rad。最大联合范数超过 1 则拒绝。自动回环还用 j-2 帧在优化后位姿上直接验证，要求有效且分数至少 0.70。该帧未参与候选搜索，但仍与相邻扫描相关。失败时删除新增边、恢复优化前位姿。
+
+### /senad/status 新增字段
+
+| 字段 | 含义 |
+|---|---|
+| raw_global_score | 最近一次所选位姿未经冲突降权的原图分，与 global_score 对照，-1 表示无值 |
+| map_support | 最近一次所选位姿的平均落点权重，-1 表示无值 |
+| candidate_weight | 最近一次重定位中排名第一的相对权重，进入跟踪后保留，-1 表示无候选 |
+| rejected_constraints | 当前进程建图时被拒绝的新增图约束次数 |
+| max_edge_ratio | 最近一次完成残差检查的最大联合范数，包括已回滚的尝试，默认 0 |
+
+旧图对照时可复制 global.yaml 到同一目录，删除副本中的 conflict_image 一行，使用同一份 scans.txt 和 optimized.txt 分别回放。先前提取的 PGM 不需要改写。保留原始文件，避免混用不同版本的冲突图。

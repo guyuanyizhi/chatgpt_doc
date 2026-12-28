@@ -201,6 +201,13 @@ struct Node : rclcpp::Node {
     out << "{\"overlap_cells\":" << (available ? evidence.overlap : -1)
         << ",\"conflict_cells\":" << (available ? evidence.conflicts : -1)
         << ",\"state\":\"" << state << "\",\"global_score\":" << e->score
+        << ",\"raw_global_score\":" << e->raw_score
+        << ",\"map_support\":" << e->support << ",\"candidate_weight\":"
+        << (e->hypotheses.tracks.empty()
+                ? -1.
+                : e->hypotheses.tracks.front().probability)
+        << ",\"rejected_constraints\":" << e->graph.rejected
+        << ",\"max_edge_ratio\":" << e->graph.last_max_ratio
         << ",\"local_score\":" << e->local.filter.local_score
         << ",\"blocked\":" << e->blocked << ",\"gap\":" << e->hypotheses.gap
         << ",\"tracks\":" << e->hypotheses.tracks.size()
